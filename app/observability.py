@@ -8,6 +8,7 @@ from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, PrivateAttr
+from .evidence import Confidence, Coverage, Kind
 
 DB = Path(__file__).resolve().parent.parent / "factcheck-runs.sqlite3"
 logger = logging.getLogger("uvicorn.error")
@@ -27,6 +28,14 @@ class Span(BaseModel):
 
 
 class ClaimEval(BaseModel):
+    coverage: Coverage | None = None
+    kind: Kind | None = None
+    sensitive: bool | None = None
+    confidence: Confidence | None = None
+    qualifying: int | None = None
+    conflict: bool = False
+    adjusted: bool = False
+    reviewed: bool = False
     verdict: Verdict
     citation_check: CitationCheck
     sources: int
@@ -89,11 +98,26 @@ def recent_runs() -> list[Run]:
 
 def summarize(runs: list[Run]) -> dict:
     live = [r for r in runs if r.mode == "live"]
-    completed = [r for r in live if r.status == 200]
+    completed = [r for r in live if r.status == 200 and not r.failure_stage]
     items = [item for r in completed for item in r.evals]
     graded = [item for item in items if item.expected is not None]
     correct = sum(item.verdict == item.expected for item in graded)
+    negatives = [i for i in graded if i.expected == "false"]
+    abstentions = [i for i in graded if i.verdict in {"insufficient_evidence", "unverifiable"}]
+    groups = {}
+    for level in ("low", "medium", "high"):
+        group = [i for i in graded if i.confidence == level]
+        groups[level] = {"total": len(group), "correct": sum(i.verdict == i.expected for i in group)}
     return {
+        "reviewed": sum(i.reviewed for i in items),
+        "sensitive": sum(bool(i.sensitive) for i in items),
+        "adjusted": sum(i.adjusted for i in items),
+        "conflicts": sum(i.conflict for i in items),
+        "false_positives": sum(i.verdict == "true" for i in negatives),
+        "negative_labels": len(negatives),
+        "abstained": len(abstentions),
+        "correct_abstentions": sum(i.verdict == i.expected for i in abstentions),
+        "confidence_groups": groups,
         "runs": len(live), "completed": len(completed),
         "claims": len(items), "graded": len(graded), "correct": correct,
         "accuracy": correct / len(graded) if graded else None,

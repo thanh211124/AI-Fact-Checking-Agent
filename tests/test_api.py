@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 import httpx
 import pytest
@@ -6,6 +6,11 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.config import Settings
+from app.reader import translation_source
+
+def facts(*texts):
+    return [{"text": t, "kind": "fact", "sensitive": False} for t in texts]
+
 
 client = TestClient(main.app)
 path = "/api/v1/check"
@@ -37,6 +42,34 @@ def test_missing_keys(config):
     assert client.post(path, json=payload).status_code == 503
 
 
+def test_translated_mal_url(monkeypatch, live):
+    translated = ("https://myanimelist-net.translate.goog/character/67065/Hachiman_Hikigaya"
+                  "?_x_tr_sl=en&_x_tr_tl=vi&_x_tr_hl=vi&_x_tr_pto=tc")
+    original = "https://myanimelist.net/character/67065/Hachiman_Hikigaya"
+
+    def tavily(self, action, **kwargs):
+        if action == "extract":
+            assert kwargs["urls"] == [original]
+            return [{"raw_content": "Hachiman Hikigaya"}]
+        return []
+
+    monkeypatch.setattr(main.Providers, "tavily", tavily)
+    monkeypatch.setattr(main.Providers, "generate",
+                        lambda self, prompt, data, schema: schema(claims=facts(data)))
+    response = client.post(path, json={"url": translated})
+    assert response.status_code == 200
+    assert response.json()["source_url"] == original
+    assert response.json()["original"] == translated
+    assert response.json()["findings"][0]["claim"] == "Hachiman Hikigaya"
+
+
+def test_translation_keeps_article_parameters():
+    assert translation_source("https://a--b-example-org.translate.goog/page?id=a%2Fb&_x_tr_tl=vi#bio") == (
+        "https://a-b.example.org/page?id=a%2Fb")
+    assert translation_source("https://example-org.translate.goog.other.org/page") is None
+    assert translation_source("https://example.org/?_x_tr_tl=vi") is None
+
+
 @pytest.fixture
 def live(monkeypatch):
     settings = Settings(_env_file=None, factcheck_mode="live", tavily_api_key="test",
@@ -55,7 +88,7 @@ def test_sources(monkeypatch, live, ids):
         if request.url.path == "/search":
             results = [{"title": "Test", "url": "https://example.org/", "content": payload["text"]}]
             return httpx.Response(200, json={"results": results if ids is not None else []})
-        result = {"claims": [payload["text"]]} if len(calls) == 2 else {
+        result = {"claims": facts(payload["text"])} if len(calls) == 2 else {
             "verdict": "true", "confidence": "high", "explanation": "Test",
             "supporting": ids, "contradicting": [],
         }
@@ -84,7 +117,7 @@ def test_sources(monkeypatch, live, ids):
 def test_preserves_other_claims(monkeypatch, live, verdict, pro, con):
     def generate(self, prompt, data, schema):
         if isinstance(data, str):
-            return schema(claims=["A", "B", "C"])
+            return schema(claims=facts("A", "B", "C"))
         if data["claim"] == "B":
             return schema(verdict=verdict, confidence="high", explanation="Unsupported",
                           supporting=pro, contradicting=con)
@@ -149,7 +182,7 @@ def test_run_review_and_privacy(monkeypatch, live):
             return httpx.Response(200, json={"results": []})
         return httpx.Response(200, json={
             "usage": {"total_tokens": 42},
-            "choices": [{"message": {"content": json.dumps({"claims": ["private-1", "private-2"]})}}],
+            "choices": [{"message": {"content": json.dumps({"claims": facts("private-1", "private-2")})}}],
         })
 
     monkeypatch.setattr(httpx.Client, "post", respond)
@@ -177,3 +210,100 @@ def test_history_limit_and_demo_exclusion():
     assert [r["id"] for r in history["runs"]] == [r.id for r in runs[:0:-1]]
     assert history["summary"]["runs"] == 0
     assert history["summary"]["accuracy"] is None
+
+
+def test_fandom_article(monkeypatch, live):
+    def fetch(self, url, **kw):
+        assert url == "https://oregairu.fandom.com/api.php"
+        assert kw["params"]["page"] == "Hachiman_Hikigaya"
+        return httpx.Response(200, request=httpx.Request("GET", url), json={
+            "parse": {"title": "Hachiman Hikigaya", "text": {"*":
+                "<script>ignored</script><aside>menu</aside><p>Article <b>text</b></p>"}}})
+
+    def generate(self, prompt, data, schema):
+        assert data == "Article text"
+        return schema(claims=facts(data))
+
+    monkeypatch.setattr(httpx.Client, "get", fetch)
+    monkeypatch.setattr(main.Providers, "generate", generate)
+    monkeypatch.setattr(main.Providers, "tavily", lambda *args, **kwargs: [])
+    response = client.post(path, json={"url":"https://oregairu.fandom.com/wiki/Hachiman_Hikigaya"})
+    assert response.json()["read_method"] == "fandom"
+    assert response.json()["run"]["spans"][0]["http_status"] == 200
+
+
+def test_facebook_reader_route(monkeypatch, live):
+    def read(target, providers):
+        assert target[1] == "122155370876304169"
+        return "Only this post"
+
+    def search(self, action, **kwargs):
+        assert action == "search"
+        assert kwargs["query"] == "Only this post"
+        return []
+
+    monkeypatch.setattr("app.reader.read_post", read)
+    monkeypatch.setattr(main.Providers, "generate",
+                        lambda self, prompt, data, schema: schema(claims=facts(data)))
+    monkeypatch.setattr(main.Providers, "tavily", search)
+    result = client.post(path, json={"url": "https://www.facebook.com/oregairuvietnam/posts/"
+                                            "hikigaya-hachiman/122155370876304169/"})
+    assert result.status_code == 200
+    assert result.json()["read_method"] == "facebook"
+    assert result.json()["findings"][0]["claim"] == "Only this post"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_ai_disconnect(monkeypatch, live, recover):
+    calls = 0
+
+    def respond(self, url, **kwargs):
+        nonlocal calls
+        if url.endswith("/search"):
+            return httpx.Response(200, json={"results": [
+                {"title": "Test", "url": "https://example.org/", "content": "Evidence"}]})
+        calls += 1
+        if calls == 3 or (calls == 4 and not recover):
+            raise httpx.ReadError("private-message")
+        result = {"claims": facts("A", "B")} if calls == 1 else {
+            "verdict": "true", "supporting": [1], "confidence": "high", "explanation": "OK"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)}}]})
+
+    monkeypatch.setattr(httpx.Client, "post", respond)
+    monkeypatch.setattr("app.providers.sleep", lambda _: None)
+    response = client.request("POST", path, json=payload)
+    assert response.status_code == 200
+    assert "private-message" not in response.text
+    data = response.json()
+    assert calls == 4
+    assert data["pending"] == ([] if recover else ["B"])
+    assert bool(data["warning"]) != recover
+    assert len(data["findings"]) == (2 if recover else 1)
+    assert data["run"]["spans"][-2]["status"] == "error"
+    assert client.get("/api/v1/runs").json()["summary"]["completed"] == int(recover)
+
+
+@pytest.mark.parametrize("raw,method", [("Full article", "indexed"), (None, "excerpt")])
+def test_extract_error_fallback(monkeypatch, live, raw, method):
+    target = "https://example.org/page"
+
+    def respond(self, url, **kwargs):
+        if url.endswith("/extract"):
+            return httpx.Response(400)
+        if "include_domains" in kwargs["json"]:
+            return httpx.Response(200, json={"results": [
+                {"url": target+"/other", "content": "Wrong"},
+                {"url": target, "content": "Excerpt", "raw_content": raw},
+            ]})
+        return httpx.Response(200, json={"results": []})
+
+    def generate(self, prompt, data, schema):
+        assert data == (raw or "Excerpt")
+        return schema(claims=facts(data))
+
+    monkeypatch.setattr(httpx.Client, "post", respond)
+    monkeypatch.setattr(main.Providers, "generate", generate)
+    response = client.request("POST", path, json={"url":target})
+    assert response.status_code == 200
+    assert response.json()["read_method"] == method
+    assert response.json()["run"]["spans"][0]["status"] == "error"

@@ -80,7 +80,7 @@ def check(data: Input):
         providers = Providers(settings, client, run)
         try:
             report = verify(original, bool(data.url), providers)
-            run.finish()
+            run.finish(failure_stage=run.failure_stage)
             return report
         except (VerificationError, httpx.HTTPError, ValueError, KeyError, IndexError,
                 TypeError, AttributeError) as exc:

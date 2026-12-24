@@ -1,4 +1,5 @@
 import json
+from time import sleep
 
 import httpx
 
@@ -6,8 +7,20 @@ from .config import Settings
 from .observability import Run
 
 
+def usable(text):
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return len(text) > 500 or not any(marker in text.lower() for marker in (
+        "enable javascript", "just a moment...", "verify you are human", "access denied",
+    ))
+
+
 class VerificationError(Exception):
     """Safe to display. Never include raw provider data or credentials."""
+
+
+class ConnectionFailure(VerificationError):
+    pass
 
 
 class Providers:
@@ -27,6 +40,8 @@ class Providers:
             )
         except httpx.TimeoutException:
             raise
+        except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise ConnectionFailure(f"{stage} bị ngắt kết nối ({type(exc).__name__}).") from None
         except httpx.RequestError:
             raise VerificationError(f"{stage} thất bại. Kiểm tra kết nối mạng.") from None
         span.http_status = response.status_code
@@ -50,19 +65,36 @@ class Providers:
             pass
         raise VerificationError(f"{stage} trả về dữ liệu không đúng định dạng JSON.")
 
-    def tavily(self, action: str, **data):
-        stage = "Tavily đọc URL" if action == "extract" else "Tavily tìm nguồn"
+    def tavily(self, action: str, *, purpose="event", **data):
+        stage = {"original": "Tavily tìm tài liệu gốc", "counter": "Tavily tìm bằng chứng phủ nhận",
+                 "critique": "Tavily tìm quan điểm phản biện",
+                 "response": "Tavily tìm phản hồi của bên liên quan"}.get(purpose, "Tavily tìm nguồn")
+        if action == "extract":
+            stage = "Tavily đọc URL"
+        if "include_domains" in data:
+            stage = "Tavily tìm bản lưu đúng URL"
         with self.run.trace(stage, self.claim_number) as span:
             result = self._post(span, f"https://api.tavily.com/{action}",
                                 self.settings.tavily_api_key, data)
             if not isinstance(result.get("results"), list):
                 raise VerificationError(f"{stage} không trả về danh sách kết quả hợp lệ.")
+            if action == "extract":
+                pages = result["results"]
+                if not pages or not isinstance(pages[0], dict) or not usable(pages[0].get("raw_content")):
+                    raise VerificationError("Tavily không đọc được URL.")
             return result["results"]
 
     def generate(self, prompt: str, data, schema):
-        stage = "AI tách luận điểm" if schema.__name__ == "Plan" else "AI đánh giá bằng chứng"
-        with self.run.trace(stage, self.claim_number) as span:
-            return self._generate(span, prompt, data, schema)
+        stage = {"Plan": "AI tách luận điểm", "FollowUp": "AI lập truy vấn đối chiếu",
+                 "EvidenceReview": "AI rà soát nguồn và mâu thuẫn"}.get(
+            schema.__name__, "AI đánh giá bằng chứng")
+        try:
+            with self.run.trace(stage, self.claim_number) as span:
+                return self._generate(span, prompt, data, schema)
+        except ConnectionFailure:
+            sleep(0.5)
+            with self.run.trace(stage + " (thử lại)", self.claim_number) as span:
+                return self._generate(span, prompt, data, schema)
 
     def _generate(self, span, prompt, data, schema):
         response = self._post(
