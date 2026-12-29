@@ -21,7 +21,7 @@ def simulate(*, speaker="A", kind="allegation", change=None, verdict="true", sen
     ]
     assessments = [
         {"id": i, "basis": "primary" if i == 1 else "independent",
-         "origin": str(i), "quote": row["content"],
+         "origin": str(i), "quote": row["content"], "provenance": row["content"][:22],
          "stance": "supports" if verdict == "true" else "contradicts"}
         for i, row in enumerate(records, 1)
     ]
@@ -73,7 +73,7 @@ def simulate(*, speaker="A", kind="allegation", change=None, verdict="true", sen
 ])
 def test_insufficient_evidence_overrides_model(change):
     result, run, searches = simulate(change=change)
-    assert len(set(searches)) == 5
+    assert len(set(searches)) in {5, 6}
     assert result.verdict == "insufficient_evidence" and result.confidence == "low"
     assert not result.supporting and not result.contradicting
     assert "Unsupported certainty" not in result.explanation

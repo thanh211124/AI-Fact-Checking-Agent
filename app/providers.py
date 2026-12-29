@@ -66,7 +66,8 @@ class Providers:
         raise VerificationError(f"{stage} trả về dữ liệu không đúng định dạng JSON.")
 
     def tavily(self, action: str, *, purpose="event", **data):
-        stage = {"original": "Tavily tìm tài liệu gốc", "counter": "Tavily tìm bằng chứng phủ nhận",
+        stage = {"gap": "Tavily tìm bổ sung khi thiếu bằng chứng",
+                 "original": "Tavily tìm tài liệu gốc", "counter": "Tavily tìm bằng chứng phủ nhận",
                  "critique": "Tavily tìm quan điểm phản biện",
                  "response": "Tavily tìm phản hồi của bên liên quan"}.get(purpose, "Tavily tìm nguồn")
         if action == "extract":

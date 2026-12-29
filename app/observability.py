@@ -28,6 +28,9 @@ class Span(BaseModel):
 
 
 class ClaimEval(BaseModel):
+    candidates: int | None = None
+    page_passages: int | None = None
+    extra_search: bool = False
     coverage: Coverage | None = None
     kind: Kind | None = None
     sensitive: bool | None = None

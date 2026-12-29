@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 Kind = Literal["fact", "attribution", "allegation", "opinion"]
 Confidence = Literal["low", "medium", "high"]
 Perspective = Literal["supports", "contradicts", "critique", "response", "context"]
-SearchPurpose = Literal["event", "original", "counter", "critique", "response"]
+SearchPurpose = Literal["event", "original", "counter", "critique", "response", "gap"]
 
 
 class SearchScope(BaseModel):
@@ -17,6 +17,8 @@ class SearchScope(BaseModel):
     returned: int = 0
     added: int = 0
     failed: bool = False
+    duplicates: int = 0
+    unusable: int = 0
 
 
 class Coverage(BaseModel):
@@ -30,6 +32,8 @@ class Claim(BaseModel):
     text: str = Field(min_length=1, max_length=400)
     kind: Kind
     sensitive: bool
+    research_query: str = Field(default="", max_length=300)
+    motive: bool = False
 
 
 class FollowUp(BaseModel):
@@ -73,6 +77,11 @@ class Assessment(BaseModel):
     basis: Literal["primary", "independent", "party", "reprint", "unclear"]
     origin: str
     quote: str
+    expertise: Literal["specialist", "general", "unknown"] = "unknown"
+    time_fit: Literal["matches", "unclear", "mismatch"] = "unclear"
+    rationale: str = Field(default="", max_length=500)
+    provenance: str = ""
+    intent_evidence: bool = False
 
 
 class EvidenceReview(BaseModel):
@@ -83,6 +92,14 @@ class EvidenceReview(BaseModel):
 
 
 PLAN_PROMPT = """Tách tối đa 3 luận điểm nguyên tử, giữ chủ thể, thời gian, mức độ chắc chắn.
+Nếu câu vừa nói đến hành động vừa nêu động cơ, tách hai khía cạnh để kiểm chứng riêng.
+Đặt motive=true cho luận điểm về mục đích, ý định hoặc động cơ. Giữ cụm từ chỉ
+hành trình cụ thể, ví dụ "ra nước ngoài" thay vì chỉ "ra đi" khi đầu vào nói về chuyến đi.
+Không biến ngày tháng hoặc địa điểm không có trong đầu vào thành luận điểm mới.
+Tạo research_query để tìm nguồn gốc phù hợp riêng cho từng luận điểm. Với hành trình
+tìm nhật ký, hồ sơ lưu trữ, với mục đích tìm thư từ, hồi ký, lời kể và nghiên cứu.
+Ví dụ “X ra đi tìm đường cứu nước” gồm hai luận điểm: X ra đi, và mục đích
+chuyến đi của X là tìm đường cứu nước. Giữ ngữ cảnh nhận diện chuyến đi ở cả hai.
 Nếu đầu vào chỉ nêu một sự kiện, chỉ trả về một luận điểm. Không lặp lại cùng sự kiện
 dưới dạng thông báo. Phân loại fact (sự kiện), attribution (ai đã nói/đăng gì), allegation (cáo buộc hoặc
 quy trách nhiệm chưa được kiểm chứng), opinion (ý kiến, khẩu hiệu, đánh giá chủ quan).
@@ -95,6 +112,21 @@ Không suy diễn độ đúng từ lập trường của người nói. Không 
 
 REVIEW_PROMPT = """Rà soát độc lập bằng chứng của đúng luận điểm, không suy đoán theo
 phe phái. Áp dụng cùng tiêu chí khi đảo vai các bên. Chỉ dựa vào các trích đoạn.
+Luôn ghi expertise (specialist nếu thấy chuyên môn phù hợp hoặc cơ quan lưu giữ tư liệu,
+general nếu nguồn tổng hợp, unknown khi chưa rõ), time_fit (matches nếu đúng giai đoạn
+của sự kiện, mismatch khi sai giai đoạn, unclear nếu chưa rõ) và rationale (một câu
+ngắn bằng tiếng Việt nêu cụ thể tư liệu nào chứng minh điều gì và giới hạn). Không
+suy đoán uy tín từ đuôi tên miền. Hồ sơ hành trình không tự chứng minh động cơ.
+Nếu bài báo trích dẫn một tài liệu thì origin là tài liệu đó. Chỉ ghi primary khi
+có chính tư liệu gốc, không chỉ vì bài được đăng trên trang cơ quan chính thức.
+intent_evidence=true chỉ khi có lời trực tiếp, thư từ, hồi ký hoặc nghiên cứu chỉ rõ
+tư liệu về ý định của chủ thể. Tiêu đề, diễn giải của tác giả và hành trình không đủ.
+Với primary, provenance phải là trích dẫn nguyên văn khác quote, cho thấy ai trực tiếp
+tạo ra tài liệu, chữ ký, số hiệu hoặc nơi lưu bản gốc. Nếu chỉ là bài giáo dục, tin
+kỷ niệm hay thuật lại lịch sử thì không chọn primary. Nếu bài nghiên cứu đối chiếu
+tài liệu có xuất xứ cụ thể thì chọn independent. Với independent, provenance trích
+nguyên văn dấu hiệu điều tra hoặc tư liệu được sử dụng. Nếu không thấy thì để trống.
+Trích quote ngắn 8-20 từ liên tiếp, không diễn đạt lại, không thêm dấu câu.
 Ghi opinion nếu là ý kiến, attribution_only nếu chỉ xác minh việc đã phát ngôn.
 Chỉ đánh dấu unresolved_conflict khi bằng chứng trực tiếp về cùng sự kiện mâu thuẫn.
 Phân loại TẤT CẢ ID đúng một lần theo nội dung thực tế, kể cả nguồn không liên quan
@@ -146,40 +178,3 @@ def similar(left, right):
     if not a or not b:
         return normalized(left) == normalized(right)
     return len(a & b) / min(len(a), len(b)) >= 0.65
-
-
-def qualifying_sources(sources, review, input_host):
-    """Conservative estimate, not proof of editorial independence."""
-    ids = [a.id for a in review.assessments]
-    accepted = []
-    for a in review.assessments:
-        if not 1 <= a.id <= len(sources) or ids.count(a.id) != 1:
-            continue
-        source = sources[a.id-1]
-        source.basis = a.basis
-        quote = normalized(a.quote)
-        if len(quote) < 12 or quote not in normalized(source.content):
-            continue
-        source.quote = a.quote
-        if a.stance in {"critique", "response"}:
-            source.perspective = a.stance
-            continue
-        if a.basis == "party" and a.stance == "contradicts":
-            source.perspective = "response"
-            continue
-        if a.stance in {"supports", "contradicts"} and a.basis in {"primary", "independent"}:
-            source.perspective = a.stance
-        host = publisher(source.url.host)
-        origin = normalized(a.origin)
-        if (source.perspective not in {"supports", "contradicts"}
-                or origin in {"", "unknown", "unclear", "không rõ"}
-                or (input_host and host == publisher(input_host))):
-            continue
-        if any(host == publisher(sources[b.id-1].url.host)
-               or origin == normalized(b.origin)
-               or similar(source.content, sources[b.id-1].content)
-               or similar(quote, b.quote) for b in accepted):
-            continue
-        accepted.append(a)
-        source.counted = True
-    return accepted

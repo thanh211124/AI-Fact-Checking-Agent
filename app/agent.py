@@ -1,29 +1,22 @@
-﻿from datetime import datetime, timezone
+from datetime import datetime, timezone
 from typing import Literal
 
+
 import httpx
-from pydantic import BaseModel, Field, HttpUrl, ValidationError
+import re
+from pydantic import BaseModel, Field, HttpUrl
 
 from .providers import Providers, VerificationError
 from .reader import read_url, translation_source
 from .observability import CitationCheck, ClaimEval, Run, Verdict
 from .evidence import (Claim, Confidence, Coverage, EvidenceReview, Kind, PLAN_PROMPT, REVIEW_PROMPT,
-                       FollowUp, Perspective, SEARCH_PROMPT, SearchScope,
-                       qualifying_sources, search_plan, sensitive_text)
+                       FollowUp, SEARCH_PROMPT, SearchScope,
+                       search_plan, sensitive_text)
+from .ranking import Candidate, Source, collect, rank_evidence, shortlist
 
 
 class Plan(BaseModel):
     claims: list[Claim] = Field(min_length=1, max_length=3)
-
-
-class Source(BaseModel):
-    title: str
-    url: HttpUrl
-    content: str = Field(min_length=1)
-    basis: str | None = None
-    quote: str | None = None
-    counted: bool = False
-    perspective: Perspective = "context"
 
 
 class Decision(BaseModel):
@@ -35,8 +28,11 @@ class Decision(BaseModel):
 
 
 class Finding(Decision):
+    excluded: list[Candidate] = Field(default_factory=list)
+    stop_reason: str = ""
     coverage: Coverage | None = None
     searches: list[SearchScope] = Field(default_factory=list)
+    motive: bool = False
     review_failed: bool = False
     kind: Kind = "fact"
     sensitive: bool = False
@@ -92,11 +88,11 @@ def evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
                        explanation="Đây là nhận định chủ quan, không thể chấm đúng hay sai.",
                        citation_check="not_required", kind=item.kind, sensitive=item.sensitive)
     searches = [SearchScope(purpose="event", query=claim)]
-    sources = []
+    pool = {}
 
     def retrieve(scope):
-        limit = 5 if scope.purpose == "event" else 3
-        options = {}
+        limit = 10 if scope.purpose == "event" else 5
+        options = {"include_raw_content": "text"}
         if item.sensitive and scope.purpose in {"event", "original", "critique", "counter"}:
             options["exclude_domains"] = ["facebook.com", "x.com", "youtube.com", "tiktok.com",
                                           "reddit.com", "threads.net", "threads.com",
@@ -109,20 +105,10 @@ def evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
                 raise
             scope.failed = True
             return
-        scope.returned = len(results)
-        for result in results:
-            if not isinstance(result, dict):
-                continue
-            try:
-                source = Source.model_validate({k: result.get(k) for k in ("title", "url", "content")})
-            except ValidationError:
-                continue
-            if source.content.strip() and all(s.url != source.url for s in sources):
-                source.content = source.content[:2000]
-                sources.append(source)
-                scope.added += 1
+        collect(pool, scope, results, claim)
 
     retrieve(searches[0])
+    sources = list(pool.values())
     if item.sensitive:
         follow_up = None
         if sources:
@@ -136,13 +122,54 @@ def evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
         searches[1:] = search_plan(item, follow_up)[1:]
         for scope in searches[1:]:
             retrieve(scope)
+    elif item.research_query.strip() and item.research_query.strip().casefold() != claim.casefold():
+        searches.append(SearchScope(purpose="original", query=item.research_query.strip()))
+        retrieve(searches[-1])
+    limit = 12 if item.sensitive else 6
+    sources, excluded = shortlist(pool, limit)
     finding = decide(item, providers, sources, input_host)
+    finding.stop_reason = "Đã hoàn thành đối chiếu theo tiêu chí."
+    if finding.verdict == "insufficient_evidence":
+        finding.stop_reason = "Chưa đủ bằng chứng trong phạm vi tìm kiếm."
+        suffix = " thư từ hồi ký lời kể trực tiếp" if item.motive else " tư liệu gốc bằng chứng độc lập"
+        query = (item.research_query.strip() if item.sensitive else "") or claim[:300] + suffix
+        if (not finding.review_failed and not finding.conflict and
+                all(s.query.casefold() != query.casefold() for s in searches)):
+            scope = SearchScope(purpose="gap", query=query)
+            searches.append(scope)
+            old_keys = set(pool)
+            retrieve(scope)
+            extra = {k: v for k, v in pool.items() if k not in old_keys}
+            # Preserve every previously assessed source, including contrary evidence.
+            fresh, skipped = shortlist(extra, 3)
+            excluded.extend(skipped)
+            if fresh:
+                try:
+                    new_sources = [Source(**s.model_dump(include={
+                        "url", "title", "content", "purpose", "relevance", "priority", "from_page"
+                    })) for s in sources + fresh]
+                    updated = decide(item, providers, new_sources, input_host)
+                    if updated.review_failed:
+                        raise VerificationError("Rà soát bổ sung chưa hoàn tất.")
+                    finding, sources = updated, new_sources
+                except (VerificationError, httpx.TimeoutException):
+                    scope.failed = True
+                    for source in fresh:
+                        excluded.append(Candidate(**{**source.model_dump(), "reason": "Lỗi rà soát bổ sung."}))
+            finding.stop_reason = ("Đã thử một lượt bổ sung, không có URL mới." if not fresh else
+                                   "Đã đạt giới hạn một lượt tìm bổ sung.")
+            if scope.failed:
+                finding.stop_reason = "Lượt bổ sung bị lỗi, giữ kết quả trước đó."
+    elif finding.verdict == "unverifiable":
+        finding.stop_reason = "Không thể kiểm chứng khách quan."
+    finding.excluded = excluded
+    finding.motive = item.motive
+    for source in sources:
+        if source.points.get("independence") == 15 and not source.counted:
+            source.reason += " Không được dùng cho kết luận cuối."
+        if not source.reason:
+            source.reason = "Chưa hoàn tất đối chiếu trích đoạn."
     finding.searches = searches
-    if not finding.reviewed and not finding.review_failed:
-        for i in finding.supporting:
-            sources[i-1].perspective = "supports"
-        for i in finding.contradicting:
-            sources[i-1].perspective = "contradicts"
     groups = {key: sum(s.perspective == key for s in sources) for key in
               ("supports", "contradicts", "critique", "response", "context")}
     failures = sum(s.failed for s in searches)
@@ -200,32 +227,33 @@ def decide(item, providers, sources, input_host):
     if not sources:
         return insufficient(item, [], "no_sources", "Không có trích đoạn hợp lệ để đối chiếu.")
 
-    data = {"claim": claim, "kind": item.kind, "sensitive": item.sensitive, "sources": [
+    data = {"claim": claim, "kind": item.kind, "sensitive": item.sensitive, "motive": item.motive, "sources": [
         {"id": i, "url": str(s.url), "title": s.title, "content": s.content}
         for i, s in enumerate(sources, 1)
     ]}
-    audit = None
-    accepted = []
-    if item.sensitive:
-        try:
-            audit = review_sources(providers, data)
-        except (VerificationError, httpx.TimeoutException):
-            result = insufficient(item, sources, "not_required", "Không hoàn tất được bước phân loại nguồn.")
-            result.review_failed = True
-            return result
-        accepted = qualifying_sources(sources, audit, input_host)
-        if sorted(a.id for a in audit.assessments) != list(range(1, len(sources)+1)):
-            result = insufficient(item, sources, "invalid", "Bước phân loại nguồn chưa bao quát đủ các trích đoạn.")
-            result.review_failed = True
-            return result
-        for row, source in zip(data["sources"], sources):
-            row["perspective"] = source.perspective
+    try:
+        audit = review_sources(providers, data)
+    except (VerificationError, httpx.TimeoutException):
+        result = insufficient(item, sources, "not_required", "Không hoàn tất được bước phân loại nguồn.")
+        result.review_failed = True
+        return result
+    accepted = rank_evidence(sources, audit, input_host, item.motive)
+    if sorted(a.id for a in audit.assessments) != list(range(1, len(sources)+1)):
+        result = insufficient(item, sources, "invalid", "Bước phân loại nguồn chưa bao quát đủ các trích đoạn.")
+        result.review_failed = True
+        return result
+    for row, source in zip(data["sources"], sources):
+        row["perspective"] = source.perspective
+        row["eligible"] = source.points.get("independence") == 15
+        row["quote"] = source.quote
+        row["score"] = source.score
+    data["sources"].sort(key=lambda row: -(row["score"] or 0))
     decision = providers.generate(PROMPT, data, Decision)
     pro, con = set(decision.supporting), set(decision.contradicting)
     if pro & con or any(not 1 <= i <= len(sources) for i in pro | con):
         result = insufficient(item, sources, "invalid", "AI dẫn sai số thứ tự nguồn hoặc dùng cùng một "
                               "nguồn trong cả hai nhóm bằng chứng. Các nguồn dưới đây chỉ để tham khảo.")
-        result.reviewed = audit is not None
+        result.reviewed = True
         return result
     if ((decision.verdict == "true" and not pro)
             or (decision.verdict == "false" and not con)
@@ -233,70 +261,66 @@ def decide(item, providers, sources, input_host):
             or (decision.verdict == "misleading" and not (pro or con))):
         result = insufficient(item, sources, "missing", "AI chưa dẫn đủ bằng chứng để kết luận về luận điểm "
                               "này. Bạn có thể đối chiếu các trích đoạn dưới đây.")
-        result.reviewed = audit is not None
+        result.reviewed = True
         return result
     finding = Finding(claim=claim, sources=sources, kind=item.kind, sensitive=item.sensitive,
                       citation_check="valid" if pro or con else "not_required", **decision.model_dump())
-    if not audit and decision.verdict in {"unverifiable", "insufficient_evidence"}:
+    review = audit
+    finding.reviewed = True
+    stances = {s.perspective for s in sources}
+    finding.conflict = review.unresolved_conflict or {"supports", "contradicts"} <= stances
+    pro = {i for i in pro if sources[i-1].perspective == "supports"}
+    con = {i for i in con if sources[i-1].perspective == "contradicts"}
+    approved = {a.id for a in accepted if (a.id in pro and a.stance == "supports")
+                or (a.id in con and a.stance == "contradicts")}
+    for i, source in enumerate(sources, 1):
+        source.counted = i in approved
+    reason = None
+    if review.opinion:
+        reason = "Đây là nhận định chủ quan, không thể chấm đúng hay sai."
+    elif review.attribution_only and item.kind != "attribution":
+        reason = "Nguồn chỉ xác nhận có phát ngôn, chưa xác minh nội dung phát ngôn."
+    elif finding.conflict or (pro and con):
+        finding.conflict = True
+        reason = "Các nguồn còn mâu thuẫn. Cần đối chiếu thêm bằng chứng trực tiếp."
+    elif item.motive and (len(approved) < 2 or not any(sources[i-1].basis == "primary" for i in approved)):
+        reason = ("Để kết luận về mục đích cần hai nguồn riêng biệt, trong đó có tư liệu gốc "
+                  "về ý định của chủ thể. Chỉ xác nhận hành trình chưa đủ.")
+    elif decision.verdict in {"unverifiable", "insufficient_evidence"}:
         finding.adjusted = decision.confidence != "low"
         finding.confidence = "low"
-        return finding
-
-    if item.sensitive or (decision.confidence == "high" and len(pro | con) >= 2 and not (pro and con)):
-        review = audit or providers.generate(REVIEW_PROMPT, data, EvidenceReview)
-        finding.reviewed = True
-        if audit is None:
-            accepted = qualifying_sources(sources, review, input_host)
-        stances = {s.perspective for s in sources}
-        finding.conflict = review.unresolved_conflict or {"supports", "contradicts"} <= stances
-        pro = {i for i in pro if sources[i-1].perspective == "supports"}
-        con = {i for i in con if sources[i-1].perspective == "contradicts"}
-        approved = {a.id for a in accepted if (a.id in pro and a.stance == "supports")
-                    or (a.id in con and a.stance == "contradicts")}
-        for i, source in enumerate(sources, 1):
-            source.counted = i in approved
-        reason = None
-        if review.opinion:
-            reason = "Đây là nhận định chủ quan, không thể chấm đúng hay sai."
-        elif sorted(a.id for a in review.assessments) != list(range(1, len(sources)+1)):
-            reason = "Chưa đối chiếu đủ các nguồn để loại trừ bằng chứng mâu thuẫn."
-        elif review.attribution_only and item.kind != "attribution":
-            reason = "Nguồn chỉ xác nhận có phát ngôn, chưa xác minh nội dung phát ngôn."
-        elif finding.conflict or (pro and con):
-            finding.conflict = True
-            reason = "Các nguồn còn mâu thuẫn. Cần đối chiếu thêm bằng chứng trực tiếp."
-        elif decision.verdict in {"unverifiable", "insufficient_evidence"}:
-            finding.adjusted = decision.confidence != "low"
-            finding.confidence = "low"
-            finding.supporting = sorted(pro & approved)
-            finding.contradicting = sorted(con & approved)
-            return finding
-        elif ((decision.verdict == "true" and not pro) or (decision.verdict == "false" and not con)
-              or (decision.verdict == "partially_true" and not (pro and con))):
-            reason = "Các trích đoạn không trực tiếp chứng minh kết luận ban đầu."
-        elif len(approved) < 2:
-            reason = ("Chưa có hai nguồn riêng biệt cùng trực tiếp chứng minh kết luận. "
-                      "Lời kể của bên liên quan và các bản đăng lại không được tính riêng.")
-        elif item.kind in {"allegation", "attribution"} and not any(
-                a.basis == "primary" and a.id in approved for a in accepted):
-            reason = "Chưa có tài liệu gốc trực tiếp xác minh luận điểm này."
-        if reason:
-            finding.verdict = "unverifiable" if review.opinion else "insufficient_evidence"
-            finding.confidence = "low"
-            finding.adjusted = True
-            finding.explanation = reason
-            finding.supporting = []
-            finding.contradicting = []
-            return finding
         finding.supporting = sorted(pro & approved)
         finding.contradicting = sorted(con & approved)
-        if item.kind == "attribution":
-            finding.explanation = ("Các nguồn được dẫn chỉ dùng để đối chiếu việc phát ngôn. "
-                                   "Cần kiểm chứng riêng nội dung bên trong phát ngôn.")
-        elif approved != set(decision.supporting + decision.contradicting):
-            finding.explanation = ("Các trích đoạn được đánh dấu bên dưới phù hợp với luận điểm."
-                                   if finding.supporting else "Các trích đoạn được đánh dấu bên dưới mâu thuẫn với luận điểm.")
-    if finding.confidence == "high" and (item.sensitive or not finding.reviewed):
+        return finding
+    elif ((decision.verdict == "true" and not pro) or (decision.verdict == "false" and not con)
+          or (decision.verdict == "partially_true" and not (pro and con))):
+        reason = "Các trích đoạn không trực tiếp chứng minh kết luận ban đầu."
+    elif len(approved) < (2 if item.sensitive else 1):
+        reason = ("Chưa đủ nguồn riêng biệt trực tiếp chứng minh kết luận. "
+                  "Lời kể của bên liên quan và các bản đăng lại không được tính riêng.")
+    elif item.kind in {"allegation", "attribution"} and not any(
+            a.basis == "primary" and a.id in approved for a in accepted):
+        reason = "Chưa có tài liệu gốc trực tiếp xác minh luận điểm này."
+    if reason:
+        for source in sources:
+            source.counted = False
+        finding.verdict = "unverifiable" if review.opinion else "insufficient_evidence"
+        finding.confidence = "low"
+        finding.adjusted = True
+        finding.explanation = reason
+        finding.supporting = []
+        finding.contradicting = []
+        return finding
+    finding.supporting = sorted(pro & approved)
+    finding.contradicting = sorted(con & approved)
+    if item.kind == "attribution":
+        finding.explanation = ("Các nguồn được dẫn chỉ dùng để đối chiếu việc phát ngôn. "
+                               "Cần kiểm chứng riêng nội dung bên trong phát ngôn.")
+    elif approved != set(decision.supporting + decision.contradicting):
+        finding.explanation = ("Các trích đoạn được đánh dấu bên dưới phù hợp với luận điểm."
+                               if finding.supporting else "Các trích đoạn được đánh dấu bên dưới mâu thuẫn với luận điểm.")
+    if finding.confidence == "high" and (item.sensitive or len(approved) < 2 or not any(
+            sources[i-1].basis == "primary" and sources[i-1].provenance for i in approved)):
         finding.adjusted = True
         finding.confidence = "medium"
     return finding
@@ -318,8 +342,12 @@ def verify(original: str, url: bool, providers: Providers) -> Report:
                                             or sensitive_text(c.text) for c in plan.claims)
     for item in plan.claims:
         item.sensitive = sensitive
+        item.motive = item.motive or bool(re.search(
+            r"\b(mục đích|ý định|động cơ|nhằm|ra đi tìm đường|intended to|motivation)\b",
+            item.text, re.I))
         claims.setdefault(item.text.strip(), item)
     host = HttpUrl(source_url or original).host if url else None
+    has_motive = any(item.motive for item in claims.values())
     findings = []
     warning = None
     for index, item in enumerate(claims.values(), 1):
@@ -333,9 +361,17 @@ def verify(original: str, url: bool, providers: Providers) -> Report:
             warning = str(exc) if isinstance(exc, VerificationError) else "Dịch vụ phản hồi quá hạn."
             break
         findings.append(finding)
+        if has_motive and not item.motive and finding.verdict in {"true", "false"}:
+            ids = sorted(set(finding.supporting + finding.contradicting))
+            refs = ", ".join(f"#{i}" for i in ids)
+            relation = "phù hợp với" if finding.verdict == "true" else "mâu thuẫn với"
+            finding.explanation = (f"Các trích đoạn {refs} {relation} luận điểm “{finding.claim}”. "
+                                   "Mục đích hoặc động cơ được kiểm tra riêng.")
         cited = set(finding.supporting + finding.contradicting)
         providers.run.evals.append(ClaimEval(
-            coverage=finding.coverage,
+            coverage=finding.coverage, candidates=len(finding.excluded) + len(finding.sources),
+            page_passages=sum(s.from_page for s in finding.sources),
+            extra_search=any(s.purpose == "gap" for s in finding.searches),
             verdict=finding.verdict, citation_check=finding.citation_check,
             kind=finding.kind, sensitive=sensitive, adjusted=finding.adjusted,
             confidence=finding.confidence, conflict=finding.conflict, reviewed=finding.reviewed,

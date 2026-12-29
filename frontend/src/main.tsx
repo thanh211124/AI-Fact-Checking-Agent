@@ -1,6 +1,7 @@
 import {useEffect, useState} from "react"
 import {createRoot} from "react-dom/client"
 import "./style.css"
+import {RankingPanel, type RankedSource, type Candidate} from "./ranking"
 import {HistoryPanel, Monitor, verdicts, evidenceLabels, type Coverage, type Run} from "./monitor"
 
 type Finding = {
@@ -16,8 +17,10 @@ type Finding = {
   contradicting: number[]
   coverage?:Coverage|null
   review_failed?:boolean
-  searches?:{purpose:string, query:string, returned:number, added:number, failed:boolean}[]
-  sources: {title: string, url: string, content: string, basis?:string, quote?:string, counted:boolean, perspective?:string}[]
+  searches?:{purpose:string, query:string, returned:number, added:number, failed:boolean, duplicates:number, unusable:number}[]
+  sources: RankedSource[]
+  excluded?: Candidate[]
+  stop_reason?: string
 }
 const types: Record<string,string> = {
   fact:"Sự kiện", attribution:"Phát ngôn", allegation:"Cáo buộc", opinion:"Nhận định chủ quan"
@@ -31,7 +34,7 @@ const groups:Record<string,string> = {
   critique:"Quan điểm phản biện", response:"Phản hồi của bên liên quan", context:"Thông tin bổ sung"
 }
 const purposes:Record<string,string> = {
-  event:"Sự kiện", original:"Tài liệu gốc", counter:"Đính chính, phủ nhận", critique:"Phản biện", response:"Phản hồi"
+  event:"Sự kiện", original:"Tài liệu gốc", counter:"Đính chính, phủ nhận", critique:"Phản biện", response:"Phản hồi", gap:"Tìm bổ sung"
 }
 
 function Sources({finding:f}:{finding:Finding}) {
@@ -54,11 +57,14 @@ function Sources({finding:f}:{finding:Finding}) {
         </div>}
       {!!coverage.search_failures && <p role="alert">{coverage.search_failures} truy vấn chưa hoàn tất. Phạm vi tìm kiếm còn hạn chế.</p>}
     </>}
+    {!!f.searches?.length && <RankingPanel sources={f.sources} excluded={f.excluded ?? []}
+      total={f.searches.reduce((n,s)=>n+s.returned,0)} stop={f.stop_reason}/>}
     {!!f.searches?.length && <details>
-      <summary>Phạm vi tìm kiếm · {f.searches.length} truy vấn · {entries.length} nguồn</summary>
+      <summary>Phạm vi tìm kiếm · {f.searches.length} truy vấn · {entries.length} nguồn được xét</summary>
       {f.searches.map(s=><div className="assessment" key={s.purpose}>
         <strong>{purposes[s.purpose]}</strong> · {s.failed?"Truy vấn lỗi":`${s.returned} kết quả, ${s.added} nguồn mới`}
         <div>{s.query}</div>
+        {!!(s.duplicates || s.unusable) && <div>Trùng URL · {s.duplicates} / Không dùng được · {s.unusable}</div>}
       </div>)}
     </details>}
     {Object.entries(groups).map(([group,name])=>{
@@ -201,8 +207,7 @@ function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>
         {!["insufficient_evidence","unverifiable"].includes(f.verdict) && <> · Độ tin cậy {labels[f.confidence]}</>}
         <p>{f.explanation}</p>
         {f.kind==="attribution" && <p>Phạm vi kiểm tra chỉ gồm người phát ngôn và lời được dẫn.</p>}
-        {f.reviewed && <p>{f.sources.filter(s=>s.counted).length}/{f.sources.length} nguồn qua bước đối chiếu.
-          Phân loại nguồn do AI ước tính.</p>}
+        {f.reviewed && <p>Phân loại nguồn do AI ước tính.</p>}
         <Sources finding={f}/>
       </article>)}
       {run && <article><Monitor key={run.id} run={run} claims={report?.findings.map(f=>f.claim)}

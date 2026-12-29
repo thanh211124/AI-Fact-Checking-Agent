@@ -7,6 +7,13 @@ from fastapi.testclient import TestClient
 from app import main
 from app.config import Settings
 from app.reader import translation_source
+from app.evidence import EvidenceReview
+
+
+def audit(quote, stance="supports"):
+    return dict(assessments=[dict(id=1, stance=stance, basis="independent", origin="archive",
+                                  quote=quote, expertise="specialist", time_fit="matches")],
+                unresolved_conflict=False, attribution_only=False, opinion=False)
 
 def facts(*texts):
     return [{"text": t, "kind": "fact", "sensitive": False} for t in texts]
@@ -86,12 +93,14 @@ def test_sources(monkeypatch, live, ids):
         if request.url.path == "/extract":
             return httpx.Response(200, json={"results": [{"raw_content": payload["text"]}]})
         if request.url.path == "/search":
-            results = [{"title": "Test", "url": "https://example.org/", "content": payload["text"]}]
+            results = [{"title": "Test", "url": "https://example.net/", "content": payload["text"]}]
             return httpx.Response(200, json={"results": results if ids is not None else []})
         result = {"claims": facts(payload["text"])} if len(calls) == 2 else {
             "verdict": "true", "confidence": "high", "explanation": "Test",
             "supporting": ids, "contradicting": [],
         }
+        if len(calls) == 4:
+            result = audit(payload["text"])
         return httpx.Response(200, json={"choices": [
             {"message": {"content": json.dumps(result)}}
         ]})
@@ -118,6 +127,8 @@ def test_preserves_other_claims(monkeypatch, live, verdict, pro, con):
     def generate(self, prompt, data, schema):
         if isinstance(data, str):
             return schema(claims=facts("A", "B", "C"))
+        if schema is EvidenceReview:
+            return schema(**audit("Excerpt for claim", "contradicts"))
         if data["claim"] == "B":
             return schema(verdict=verdict, confidence="high", explanation="Unsupported",
                           supporting=pro, contradicting=con)
@@ -125,13 +136,13 @@ def test_preserves_other_claims(monkeypatch, live, verdict, pro, con):
 
     monkeypatch.setattr(main.Providers, "generate", generate)
     monkeypatch.setattr(main.Providers, "tavily", lambda *args, **kwargs: [
-        {"title": "Test", "url": "https://example.org/", "content": "Excerpt"}
+        {"title": "Test", "url": "https://example.org/", "content": "Excerpt for claim"}
     ])
     response = client.post(path, json=payload)
     assert response.status_code == 200
     findings = response.json()["findings"]
     assert [f["verdict"] for f in findings] == ["false", "insufficient_evidence", "false"]
-    assert findings[1]["sources"][0]["content"] == "Excerpt"
+    assert findings[1]["sources"][0]["content"] == "Excerpt for claim"
     assert "Unsupported" not in response.text
     checks = response.json()["run"]["evals"]
     assert checks[1]["citation_check"] == ("invalid" if pro and con else "missing")
@@ -187,7 +198,7 @@ def test_run_review_and_privacy(monkeypatch, live):
 
     monkeypatch.setattr(httpx.Client, "post", respond)
     run = client.request("POST", path, json=payload).json()["run"]
-    assert [s["claim_number"] for s in run["spans"]] == [None, 1, 2]
+    assert [s["claim_number"] for s in run["spans"]] == [None, 1, 1, 2, 2]
     assert run["spans"][0]["tokens"] == 42
     assert run["spans"][0]["http_status"] == 200
     assert run["duration_ms"] >= 0
@@ -239,7 +250,7 @@ def test_facebook_reader_route(monkeypatch, live):
 
     def search(self, action, **kwargs):
         assert action == "search"
-        assert kwargs["query"] == "Only this post"
+        assert kwargs["query"].startswith("Only this post")
         return []
 
     monkeypatch.setattr("app.reader.read_post", read)
@@ -261,7 +272,10 @@ def test_ai_disconnect(monkeypatch, live, recover):
         nonlocal calls
         if url.endswith("/search"):
             return httpx.Response(200, json={"results": [
-                {"title": "Test", "url": "https://example.org/", "content": "Evidence"}]})
+                {"title": "Test", "url": "https://example.org/", "content": "Evidence for claim"}]})
+        if "EvidenceReview" in kwargs["json"]["messages"][0]["content"]:
+            return httpx.Response(200, json={"choices": [{"message": {
+                "content": json.dumps(audit("Evidence for claim"))}}]})
         calls += 1
         if calls == 3 or (calls == 4 and not recover):
             raise httpx.ReadError("private-message")

@@ -17,6 +17,7 @@ export const evidenceLabels:Record<string,string> = {
 type Span = {stage:string, duration_ms:number, tokens:number|null, status:string,
   http_status:number|null, claim_number:number|null}
 type Evaluation = {citation_check:string, verdict:string, expected:string|null,
+  candidates?:number|null, page_passages?:number|null, extra_search?:boolean,
   coverage?:Coverage|null,
   reviewed:boolean, qualifying:number|null, adjusted:boolean, conflict:boolean, sensitive:boolean|null,
   citations:number, sources:number, cited_hosts:number}
@@ -69,6 +70,8 @@ export function Monitor({run, claims, onSave}:{run:Run, claims?:string[], onSave
     {run.evals.map((e,i)=><div className="assessment" key={i}>
       <strong>#{i+1} · {claims?.[i] ?? verdicts[e.verdict]}</strong>
       <div>{checks[e.citation_check]} · Dẫn {e.citations}/{e.sources} nguồn từ {e.cited_hosts} tên miền</div>
+      {e.candidates!=null && <div>{e.candidates} URL ứng viên · {e.page_passages} đoạn lấy từ nội dung trang
+        {e.extra_search && " · Đã tìm bổ sung"}</div>}
       {e.reviewed && <div>Qua đối chiếu {e.qualifying} nguồn{e.conflict && " · Có mâu thuẫn"}</div>}
       {e.coverage && <div>Bằng chứng · {evidenceLabels[e.coverage.evidence]}
         {e.sensitive && <> · {e.coverage.perspectives}/4 nhóm góc nhìn · {e.coverage.groups.critique} phản biện · {e.coverage.groups.response} phản hồi</>}

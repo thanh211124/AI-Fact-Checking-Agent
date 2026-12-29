@@ -64,16 +64,34 @@ Gửi `POST /api/v1/check` với một trong hai dạng JSON.
 
 - `app/main.py` kiểm tra đầu vào và phục vụ giao diện đã build.
 - `app/providers.py` gọi Tavily Extract, Search và mô hình ngôn ngữ.
-- `app/agent.py` dùng tối đa 12.000 ký tự đầu của trang, tách tối đa 3 luận điểm và lấy tối đa 5 trích đoạn cho truy vấn ban đầu. Mỗi đoạn giới hạn 2.000 ký tự.
+- `app/agent.py` dùng tối đa 12.000 ký tự đầu của trang đầu vào và tách tối đa 3 luận điểm. Với mỗi luận điểm, Agent yêu cầu Tavily trả tối đa 10 kết quả đầu cùng nội dung trang nếu có.
 - `frontend/src` hiển thị từng luận điểm, nhóm nguồn, thời điểm và phạm vi tìm kiếm. Các nguồn giữ số thứ tự ban đầu sau khi nhóm để người đọc tra cứu trích dẫn.
 
 Kết luận có thể là đúng, sai, đúng một phần, gây hiểu nhầm, chưa đủ bằng chứng hoặc không thể kiểm chứng. Khi thiếu trích đoạn hợp lệ, thiếu căn cứ bắt buộc hoặc trích dẫn sai số thứ tự, hệ thống đánh dấu riêng luận điểm đó là **Chưa đủ bằng chứng** với độ tin cậy thấp. Các nguồn tìm được vẫn hiển thị để tham khảo. Các luận điểm khác được kiểm chứng bình thường. Cần đọc lại nguồn gốc vì kiểm tra chỉ số không đảm bảo mô hình hiểu đúng nội dung. Độ tin cậy do mô hình tự đánh giá, chưa hiệu chuẩn.
+
+### Vì sao chọn nguồn này?
+
+Ví dụ với “Bác Hồ ra đi tìm đường cứu nước”, Agent được hướng dẫn tách hành trình khỏi mục đích. Sổ tàu có thể đối chiếu hành trình. Để đánh giá động cơ cần tìm thêm lời kể, thư từ hoặc nghiên cứu dẫn tư liệu phù hợp. Mô hình có thể tách luận điểm khác nhau giữa các lượt.
+
+Trong báo cáo, mở **Phạm vi tìm kiếm** và **Bảng xếp hạng và lý do chọn nguồn**. Agent chỉ xét tập kết quả Tavily trả về cho các truy vấn cụ thể. Không có danh sách ưu tiên cố định theo tên báo. Với luận điểm được nhận diện là động cơ, hệ thống yêu cầu hai nguồn riêng biệt, có ít nhất một tư liệu gốc, cùng dấu vết xuất xứ và bằng chứng về ý định.
+
+| Ngân sách mỗi luận điểm | Thông thường | Nhạy cảm |
+|---|---:|---:|
+| Kết quả ban đầu | 10 | 10 |
+| Truy vấn theo hướng khác | Tối đa 1 × 5 | Tối đa 4 × 5 |
+| Số nguồn đưa vào đối chiếu lần đầu | 6 | 12 |
+| Nếu chưa đủ căn cứ | Thêm tối đa 5 kết quả, xét 3 URL mới | Thêm tối đa 5 kết quả, xét 3 URL mới |
+
+1. `app/ranking.py` bỏ URL trùng sau khi gỡ phần neo và tham số theo dõi phổ biến. Nếu có văn bản trang, bộ lọc so khớp từ khóa trên tối đa 100.000 ký tự đầu và chọn một đoạn liên tục tối đa 2.000 ký tự. Nếu đoạn tìm kiếm sát hơn, hệ thống giữ đoạn đó. Mô hình chỉ đọc đoạn đã chọn.
+2. Điểm sơ tuyển gồm 60% điểm liên quan của Tavily và 40% tỷ lệ từ khóa của luận điểm xuất hiện trong tiêu đề và đoạn trích. Nếu thiếu điểm Tavily, dùng tỷ lệ từ khóa. Ưu tiên đại diện mỗi hướng tìm, rồi đến nhóm tên miền khác nhau. Bỏ đoạn trùng hệt. Các URL ngoài giới hạn vẫn được liệt kê.
+3. Điểm ưu tiên đối chiếu gồm chuyên môn (25), bằng chứng trực tiếp (25), liên quan (20), độc lập ước tính (15), phù hợp thời kỳ (10) và xuất xứ (5). Đây là trọng số thử nghiệm. Điểm không phải xác suất đúng. Hệ thống kiểm tra trích dẫn khớp văn bản và yêu cầu dấu vết xuất xứ riêng khi nhận diện tài liệu gốc. Việc phân loại chuyên môn, động cơ, thời kỳ và xuất xứ còn phụ thuộc mô hình.
+4. Ưu tiên bản có điểm cao hơn khi các nguồn cùng nơi xuất bản, cùng xuất xứ hoặc gần trùng. Giữ ID gốc để đối chiếu. Nếu thiếu bằng chứng và chưa gặp mâu thuẫn hoặc lỗi rà soát, Agent có thể tìm bổ sung một lần, rồi đối chiếu lại cả nguồn cũ và mới. Việc lấy nội dung trang và gọi AI nhiều lượt có thể tăng độ trễ và chi phí API.
 
 ### Kiểm tra nội dung nhạy cảm
 
 Hệ thống phân loại sự kiện, phát ngôn, cáo buộc và ý kiến. Ý kiến chủ quan không được chấm đúng hay sai. Với phát ngôn, đáp án chuẩn chỉ xét ai đã nói gì. Cần đối chiếu riêng sự kiện trong lời nói. Kết luận về một luận điểm không đại diện cho toàn bài hoặc quan điểm của tác giả.
 
-Nếu mô hình hoặc bộ từ khóa phát hiện nội dung nhạy cảm, hoặc có cáo buộc hay phát ngôn được dẫn lại, cả lượt dùng chế độ thận trọng. Với mỗi luận điểm có thể kiểm chứng, mô hình dùng trích đoạn ban đầu để soạn thêm bốn truy vấn tìm tài liệu gốc, bằng chứng phủ nhận, ý kiến phản biện và phản hồi. Mỗi truy vấn bổ sung lấy tối đa 3 kết quả. Tổng cộng có thể có 5 lượt Tavily và 17 trích đoạn trước khi loại URL trùng cho mỗi luận điểm. Một số mạng xã hội và diễn đàn được loại khỏi truy vấn tìm chứng cứ và phản biện, nhưng vẫn có thể xuất hiện ở lượt tìm phản hồi. Việc này có thể tăng chi phí và thời gian chờ.
+Nếu mô hình hoặc bộ từ khóa phát hiện nội dung nhạy cảm, hoặc có cáo buộc hay phát ngôn được dẫn lại, cả lượt dùng chế độ thận trọng. Mô hình dùng trích đoạn ban đầu để soạn thêm bốn truy vấn tìm tài liệu gốc, bằng chứng phủ nhận, ý kiến phản biện và phản hồi. Một số mạng xã hội và diễn đàn được loại khỏi truy vấn tìm chứng cứ và phản biện, nhưng vẫn có thể xuất hiện ở lượt tìm phản hồi.
 
 Mở **Phạm vi tìm kiếm** để xem câu truy vấn, số kết quả, số nguồn mới hoặc lỗi dịch vụ. Truy vấn chỉ hiển thị trong báo cáo hiện tại. Lịch sử chỉ lưu số liệu. Mô hình phân loại trích đoạn theo nhóm tối đa 6 nguồn trước khi kết luận. Nếu có tối đa 6 nguồn bị bỏ sót hoặc trùng số thứ tự, hệ thống thử lại riêng các nguồn này một lần. Khi vẫn thiếu, báo cáo giữ các nhóm đã nhận diện và ghi rõ bước rà soát chưa hoàn tất. Vai trò của nguồn tùy thuộc vào nội dung trích đoạn, không phụ thuộc truy vấn tìm ra nguồn đó.
 
@@ -107,4 +125,4 @@ SQLite giữ tối đa 100 lượt gần nhất trong `factcheck-runs.sqlite3` t
 
 Các bài kiểm thử trong `tests/test_api.py` dùng phản hồi giả lập, không cần khóa. `requirements.in` liệt kê thư viện trực tiếp và `requirements.txt` lưu phiên bản đã cài.
 
-Bước tiếp theo theo lộ trình đề tài là bổ sung vòng lặp tìm nguồn khi thiếu bằng chứng, ngân sách dừng và lập lại kế hoạch. Các giai đoạn sau sẽ quản lý ngữ cảnh, bộ nhớ, theo dõi chi phí, đánh giá bằng bộ dữ liệu chuẩn và mở rộng đầu vào đa phương tiện.
+Các hướng phát triển tiếp theo gồm hiệu chuẩn trọng số bằng bộ dữ liệu có đáp án chuẩn, theo dõi chi phí và mở rộng đầu vào đa phương tiện.

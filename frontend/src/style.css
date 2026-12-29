@@ -36,3 +36,9 @@ blockquote { margin:12px 0; padding:10px 16px; border-left:3px solid #197265; ba
 .sources .stats { grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr)) }
 .sources p,.gaps { font-size:14px }
 .gaps:not(:empty) { margin:12px 0; padding:10px 14px; background:#fff6df; border-radius:8px; color:#684508 }
+.ranking { margin:20px 0 0 }
+.ranking .stats { grid-template-columns:repeat(auto-fit,minmax(min(135px,100%),1fr)) }
+.rank-row summary { font-weight:600; margin-bottom:6px }
+.criterion { display:grid; grid-template-columns:minmax(0,1.8fr) minmax(38px,1fr) 44px; align-items:center; gap:8px; font-size:14px; padding:3px 0 }
+.criterion meter { width:100% }
+.criterion span:last-child { text-align:right }
