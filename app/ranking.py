@@ -5,7 +5,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
-from .evidence import Perspective, SearchPurpose, normalized, publisher, similar
+from .evidence import OFFICIAL_DOMAINS, Perspective, SearchPurpose, normalized, publisher, similar
 
 
 class Candidate(BaseModel):
@@ -98,9 +98,15 @@ def collect(pool, scope, results, claim, *, blocked=(), accept_passage=None):
         pool[key] = source
 
 
-def shortlist(pool, limit):
+def shortlist(pool, limit, *, prefer_government=False):
     """Reserve one spot per query type, then prefer distinct publishers."""
     ordered = sorted(pool.values(), key=lambda s: -s.priority)
+    if prefer_government:
+        # Reserve the first places in the per-query pass, keeping the actual relevance scores.
+        def official(source):
+            host = source.url.host.lower().rstrip(".")
+            return any(host == domain or host.endswith("." + domain) for domain in OFFICIAL_DOMAINS)
+        ordered.sort(key=lambda s: not official(s))
     selected, rejected = [], []
     purposes, hosts = set(), set()
     for stage in ("purpose", "publisher", "remaining"):

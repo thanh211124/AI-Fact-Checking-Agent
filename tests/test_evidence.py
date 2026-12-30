@@ -2,10 +2,104 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.agent import Decision, Plan, verify, review_sources
-from app.evidence import EvidenceReview, FollowUp
+from app.agent import Decision, Plan, decide, verify, review_sources
+from app.evidence import Claim, EvidenceReview, FollowUp, dated_action_excerpt, denied_action, shared_event_details
+from app.ranking import Source
 from app.observability import Run, summarize
 from app.providers import VerificationError
+
+
+def test_only_repeat_corroborated_event_details():
+    facts = ["Ngày 2/9/1945 tại quảng trường Ba Đình, Hà Nội.",
+             "Chiều 02-09-1945, tại Quảng trường Ba Đình."]
+    assert shared_event_details(facts) == " vào ngày 2/9/1945 tại Quảng trường Ba Đình"
+    assert not shared_event_details(facts[:1])
+    assert not shared_event_details(facts + ["Ngày 5/6/1911 tại Nhà hát Lớn."])
+
+
+def test_dated_excerpt_needs_same_actor_action_and_object():
+    claim = "Chủ tịch Hồ Chí Minh đọc Tuyên ngôn Độc lập"
+    sentence = "Ngày 2/9/1945, tại Quảng trường Ba Đình, Chủ tịch Hồ Chí Minh đã đọc bản Tuyên ngôn Độc lập"
+    assert dated_action_excerpt(claim, sentence + ", khai sinh nước Việt Nam.") == sentence
+    for wrong in ["không đọc", "soạn thảo", "ký"]:
+        assert not dated_action_excerpt(claim, sentence.replace("đã đọc", wrong))
+    assert not dated_action_excerpt(claim, sentence.replace("Hồ Chí Minh", "Nguyễn Văn A"))
+    assert not dated_action_excerpt(claim, sentence.replace("Tuyên ngôn Độc lập", "một bức thư"))
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_dated_public_sources_do_not_count_reposts(duplicate):
+    item = Claim(text="Bác Hồ không phải là người đọc Tuyên ngôn Độc lập", kind="fact", sensitive=True)
+    texts = [
+        "Ngày 2/9/1945 tại Quảng trường Ba Đình, Chủ tịch Hồ Chí Minh trịnh trọng đọc bản Tuyên ngôn Độc lập.",
+        "Ngày 2-9-1945, tại Quảng trường Ba Đình lịch sử, thay mặt Chính phủ lâm thời, Chủ tịch Hồ Chí Minh đọc Tuyên ngôn Độc lập.",
+    ]
+    rows = [Source(title="Lịch sử", url=f"https://site{i}.gov.vn", purpose="original", content=t)
+            for i, t in enumerate(texts)]
+
+    def generate(prompt, data, schema):
+        if schema is Decision:
+            return Decision(verdict="insufficient_evidence", confidence="low", explanation="Thiếu nguồn.")
+        return EvidenceReview(assessments=[
+            dict(id=i, origin=f"site{i}", basis="reprint" if duplicate and i == 2 else "primary",
+                 stance="supports", quote="Chủ tịch Hồ Chí Minh") for i in (1, 2)],
+            opinion=False, attribution_only=False, unresolved_conflict=False)
+
+    finding = decide(item, SimpleNamespace(generate=generate), rows, None)
+    if duplicate:
+        assert finding.verdict == "insufficient_evidence"
+    else:
+        assert finding.verdict == "false"
+        assert "2/9/1945 tại Quảng trường Ba Đình" in finding.assessment
+
+
+@pytest.mark.parametrize("text", [
+    "Bác Hồ đọc Tuyên ngôn Độc lập", "A bị cáo buộc viết tài liệu giả mạo",
+    "Nguyễn Du không phải người duy nhất viết về đề tài đó",
+    "Hà không viết cuốn sách và không ký hợp đồng", "Người ta nói An không viết bài này",
+    "An không phải là người đọc cuốn sách chưa công bố",
+])
+def test_do_not_invert_complex_statements(text):
+    assert denied_action(text) is None
+
+
+@pytest.mark.parametrize("name,subject,activity", [
+    ("Bác Hồ", "Chủ tịch Hồ Chí Minh", "đọc Tuyên ngôn Độc lập"),
+    ("Nguyễn Du", "Nguyễn Du", "viết Truyện Kiều"),
+])
+@pytest.mark.parametrize("conflict", [True, False])
+def test_negated_action_checks_positive_evidence(name, subject, activity, conflict):
+    claim = f"{name} không phải là người {activity}"
+    event = f"{subject} {activity}"
+    searches = []
+    def search(action, query, **kwargs):
+        searches.append(query)
+        return [dict(url="https://a.example.com/a", title="Hồ sơ", content=event + " theo tài liệu lưu trữ."),
+                dict(url="https://b.example.org/b", title="Tiểu sử",
+                     content="Trong công trình nghiên cứu của viện, " + subject +
+                             (" không " if conflict else " đã trực tiếp ") + activity + ".")]
+
+    def generate(prompt, data, schema):
+        if schema is Plan:
+            return Plan(claims=[dict(text=event, kind="allegation", sensitive=True)])
+        if schema is EvidenceReview:
+            assert data["claim"] == event
+            return EvidenceReview(assessments=[
+                dict(id=s["id"], origin=s["url"], basis="independent", quote=s["content"],
+                     stance="contradicts" if " không " in s["content"] else "supports")
+                for s in data["sources"]], opinion=False, attribution_only=False, unresolved_conflict=False)
+        assert schema is Decision and conflict
+        return Decision(verdict="insufficient_evidence", confidence="low", explanation="Mâu thuẫn.")
+
+    f, = verify(claim, False, SimpleNamespace(run=Run(mode="live"), generate=generate, tavily=search)).findings
+    assert f.claim == claim and f"Ai {activity}?" in searches
+    assert event in searches or '"Truyện Kiều của Nguyễn Du"' in searches
+    if conflict:
+        assert f.conflict and f.verdict == "insufficient_evidence"
+    else:
+        assert f.verdict == "false" and event in f.assessment
+        assert len(f.contradicting) == 2 and not f.supporting
+        assert all(r.perspective == "contradicts" for r in f.references)
 
 
 def simulate(*, speaker="A", kind="allegation", change=None, verdict="true", sensitive=False,

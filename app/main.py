@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
 from .agent import Report, verify
+from .direct import local_claims
 from .config import Settings
 from .providers import Providers, VerificationError
 from .observability import STORAGE_ERRORS, Run, SavedCheck, Verdict, recent_runs, review, summarize
@@ -96,7 +97,7 @@ def check(data: Input, user: auth.Access = Depends(auth.require)):
     if settings.factcheck_mode == "demo":
         run.finish()
         return Report(mode="demo", original=original, findings=[], run=run)
-    if not settings.tavily_api_key or not settings.llm_api_key:
+    if (not settings.tavily_api_key or not settings.llm_api_key) and not (data.text and local_claims(original)):
         return failed(run, 503, "Cấu hình", "Thiếu TAVILY_API_KEY hoặc LLM_API_KEY trong .env.")
     with httpx.Client(timeout=45) as client:
         providers = Providers(settings, client, run)

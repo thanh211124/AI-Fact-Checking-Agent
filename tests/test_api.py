@@ -50,6 +50,13 @@ def test_missing_keys(config):
     assert client.post(path, json=payload).status_code == 503
 
 
+def test_local_checks_without_cloud_keys(config):
+    config.factcheck_mode = "live"
+    response = client.post(path, json={"text":"1+1=2\n1 + 1 = 3\nCơn Mưa Ngang Qua của SOOBIN"})
+    assert response.status_code == 200
+    assert [r["verdict"] for r in response.json()["findings"]] == ["true","false","false"]
+
+
 def test_translated_mal_url(monkeypatch, live):
     translated = ("https://myanimelist-net.translate.goog/character/67065/Hachiman_Hikigaya"
                   "?_x_tr_sl=en&_x_tr_tl=vi&_x_tr_hl=vi&_x_tr_pto=tc")

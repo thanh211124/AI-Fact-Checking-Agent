@@ -10,6 +10,7 @@ type Reference = {id:number, title:string, url:string, quote:string, from_page:b
   counted:boolean, perspective:string, reason:string}
 
 export type AnswerData = {
+  calculated?:boolean
   context_notes?:{heading:string,text:string,publisher:string,date:string,url:string}[]
   disputed_title?:boolean
   kind:string
@@ -26,7 +27,7 @@ const labels: Record<string,string> = {
 }
 
 function findingLabel(f: AnswerData) {
-  if(f.disputed_title) return "Chủ quyền đang có tranh chấp"
+  if(f.disputed_title) return "Lập trường của Việt Nam"
   if (f.kind === "attribution") {
     if(f.verdict==="true") return "Có bằng chứng về việc phát ngôn"
     if(f.verdict==="false") return "Có bằng chứng bác bỏ việc phát ngôn"
@@ -84,7 +85,8 @@ export function Answer({finding:f}:{finding:AnswerData}) {
         </blockquote>)}
       </section>
     })}
-    {!refs.length && !notes.length && <p className="no-ref">{f.kind==="opinion"
+    {f.calculated && <p className="no-ref">Kết quả tính trực tiếp bằng số học chính xác.</p>}
+    {!f.calculated && !refs.length && !notes.length && <p className="no-ref">{f.kind==="opinion"
       ?"Nhận xét dựa trên cách diễn đạt của câu. Không có nguồn bên ngoài được dùng."
       :"Chưa có trích dẫn đủ điều kiện cho luận điểm này."}</p>}
     {!!notes.length && <div className="context-sections">

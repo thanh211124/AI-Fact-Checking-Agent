@@ -513,6 +513,12 @@ def test_signin_ui(signup, tmp_path, monkeypatch):
                 page.get_by_role("button", name="Lịch sử").click()
                 row.first.locator("summary").click()
                 expect(row.first.locator(".cited q")).to_contain_text("nhiệt đới gió mùa")
+                page.locator(".pages button").first.click()
+                page.locator("textarea:visible").fill("1+1=2\n1+ 1 = 3\nCơn mưa ngang qua của SOOBIN")
+                page.locator(".composer:visible footer button").click()
+                expect(page.locator(".finding .verdict")).to_have_text(["Đúng","Sai","Sai"])
+                expect(page.locator(".finding").first).not_to_contain_text("Chưa có trích dẫn")
+                expect(page.locator(".finding").last).to_contain_text("Sơn Tùng M-TP")
                 for claim, lead, count in [
                     ("Tô Lâm phản cuốc", "không đưa ra căn cứ", 4),
                     ("Việt Nam Cộng Hòa mới là chính quyền Việt Nam hiện nay", "không phải là chính quyền", 4),

@@ -195,9 +195,26 @@ dẫn đã qua bước đối chiếu. **Trích đoạn cần đối chiếu th�
 hoặc ý kiến phản biện chưa đủ điều kiện tính vào kết luận. Không suy ra rằng
 một bên đồng ý với phát ngôn chỉ vì họ tường thuật lại phát ngôn đó.
 
-Với câu khẳng định chủ quyền trực tiếp về Hoàng Sa hoặc Trường Sa, hệ thống
-ưu tiên truy vấn về tuyên bố chính thức, yêu sách của các bên và phạm vi phán
-quyết. Giao diện ghi rõ tình trạng tranh chấp, bên trong vẫn dùng nhãn
+Trong chế độ live, hệ thống tự tính các đẳng thức số học đơn giản bằng phân số
+chính xác. Ví dụ, `1 + 1 = 3` cho kết quả **Sai** và hiển thị kết quả đúng là 2.
+Phép chia cho 0 được giải thích riêng.
+
+Với câu “bài X của Y”, hệ thống kiểm tra nghệ sĩ thể hiện bản phát hành.
+“Cơn Mưa Ngang Qua” có dữ liệu đối chiếu sẵn từ Apple Music. Với các bài khác,
+hệ thống ưu tiên tìm theo tựa bài trên YouTube, đồng thời tra báo chí và
+trang thông tin âm nhạc. Khi dữ liệu tìm kiếm cho biết kênh đã xác minh
+và khớp nghệ sĩ, hệ thống có thể đối chiếu video với Hợp Âm Việt.
+Chữ “Official” trong tiêu đề chưa đủ để xác nhận nguồn. Nếu chưa đủ dữ liệu,
+hệ thống tìm thêm trên Apple Music, Spotify, Zing MP3 và NhacCuaTui.
+Để xác định tác giả, hệ thống cần thông tin sáng tác riêng.
+Khi có nhiều bản cùng tên với nghệ sĩ khác nhau, hệ thống chuyển sang đọc
+bằng chứng. Câu hỏi về sáng tác hoặc hát lại được xét riêng.
+
+Với chính trị và chủ quyền Việt Nam, hệ thống ưu tiên tìm và chọn nguồn của
+cơ quan nhà nước Việt Nam, đồng thời tìm nguồn độc lập để đối chiếu.
+Với câu khẳng định chủ quyền trực tiếp về Hoàng Sa hoặc Trường Sa, phần
+“Lập trường của Việt Nam” nêu rõ Việt Nam khẳng định chủ quyền đối với hai
+quần đảo. Hệ thống vẫn giải thích tình trạng tranh chấp và dùng nhãn
 `insufficient_evidence` cho kết luận pháp lý. Việc một tổ chức có phát ngôn
 hay bên nào kiểm soát một địa điểm là những câu hỏi riêng.
 

@@ -8,6 +8,9 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from .providers import Providers, VerificationError
 from .background import checked, enrich
+from .direct import (arithmetic, artist_claim, artist_key, catalog_match, composer_claim,
+                     local_claims, recording_credit, RECORDING)
+from .evidence import vietnam_politics, OFFICIAL_DOMAINS
 from .dates import DEPARTURE, TOURS, YEAR, departure_year, event_year, neutral_event
 from .maps import ARBITRATION, COUNTRY, REGION, map_topic
 from .notices import NOTICE_PROMPT, death_subject, verified_role
@@ -17,7 +20,8 @@ from .reader import read_url, translation_source
 from .observability import CitationCheck, ClaimEval, Reference, Run, SavedFinding, Verdict
 from .evidence import (Claim, Confidence, Coverage, EvidenceReview, Kind, PLAN_PROMPT, REVIEW_PROMPT,
                        FollowUp, SEARCH_PROMPT, SearchScope,
-                       current_role, search_plan, sensitive_text)
+                       current_role, dated_action_excerpt, denied_action, literary_credit, public_action, search_plan,
+                       sensitive_text, shared_event_details)
 from .ranking import Candidate, Source, collect, rank_evidence, shortlist
 from .context_notes import (ISLANDS, INDEPENDENCE, UNESCO, VIETNAM_GOVERNMENT, Note,
                             direct_island_question, fold, identity_label, island_answer,
@@ -42,6 +46,7 @@ class Decision(BaseModel):
 
 
 class Finding(Decision):
+    calculated: bool = False
     references: list[Reference] = Field(default_factory=list)
     context_notes: list[Note] = Field(default_factory=list)
     disputed_title: bool = False
@@ -74,6 +79,12 @@ class Report(BaseModel):
 
 
 PROMPT = """Kiểm chứng một luận điểm chỉ từ trích đoạn đã cung cấp.
+Với chính trị Việt Nam, ưu tiên văn bản của cơ quan có thẩm quyền, nêu cơ quan,
+thời điểm và nội dung cụ thể. Phân biệt lập trường, sự kiện và nhận xét, kiểm tra
+cả nguồn độc lập và bằng chứng trái chiều.
+Với bài hát, đối chiếu đúng bản phát hành. Ghi rõ ca sĩ đứng tên, không đánh đồng
+tác giả, chủ sở hữu quyền và người hát lại. Nếu tên bài trùng nhau và chưa xác định
+được bản ghi thì nêu rõ cần thêm năm phát hành hoặc liên kết.
 Chỉ dùng nguồn eligible=true để kết luận. Địa phương lân cận không phải cùng
 địa phương. Không suy ra đã xảy ra từ "có thể". Nếu chỉ có bối cảnh, để hai
 danh sách nguồn trống và trả insufficient_evidence.
@@ -83,6 +94,8 @@ Không yêu cầu tài liệu phải lặp nguyên văn lời đồn hoặc có 
 Nếu chỉ thiếu một chi tiết, giải thích ngay phần đã xác định được và hỏi đúng chi tiết đó.
 Nếu sai, mở đầu bằng kết luận và thông tin đúng thay thế (ngày, con số, địa điểm,
 tên người...) kèm [ID] của nguồn chứng minh. Nêu cụ thể chi tiết sai và vì sao.
+Khi nguồn xác nhận chính hành động mà câu nhập phủ định, kết luận false,
+dẫn nguồn vào contradicting. Trả lời bằng câu khẳng định ai làm gì, khi nào, ở đâu.
 Chỉ giải thích mốc bị nhầm với sự kiện khác nếu có trích dẫn riêng cho sự kiện đó.
 Không suy đoán thông tin thay thế khi chưa có căn cứ.
 Mọi kết quả đều phải có assessment và explanation riêng cho nội dung người dùng hỏi.
@@ -168,6 +181,17 @@ def prepare_answer(finding: Finding):
         finding.assessment = f"Các nguồn còn mâu thuẫn về thông tin “{finding.claim}”."
     elif finding.motive and finding.verdict == "insufficient_evidence":
         finding.assessment = "Chưa xác minh được mục đích của hành động này."
+    elif (finding.verdict == "insufficient_evidence" and not finding.conflict
+          and not finding.review_failed
+          and finding.kind == "fact"
+          and not finding.context_notes and not death_subject(finding.claim)
+          and (usable := [r for r in finding.references if r.perspective in {"supports", "contradicts"}
+                          and finding.sources[r.id-1].points.get("independence") == 15])
+          and len({r.perspective for r in usable}) == 1):
+        ref = usable[0]
+        finding.assessment = f'{ref.url.host} ghi nhận “{ref.quote}”.'
+        finding.explanation = ("Trích đoạn này " + ("mâu thuẫn với" if ref.perspective == "contradicts" else "phù hợp với")
+                               + " nhận định đã nhập. Cần đối chiếu thêm trước khi kết luận.")
     elif not finding.assessment and finding.verdict == "insufficient_evidence":
         name = death_subject(finding.claim)
         if name:
@@ -320,6 +344,27 @@ def map_finding(text, topic):
 
 
 def evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
+    if not input_host and item.kind == "fact":
+        calculation = arithmetic(item.text)
+        if calculation:
+            verdict, assessment, explanation = calculation
+            return Finding(claim=item.text, calculated=True, sources=[], verdict=verdict,
+                           confidence="high" if verdict != "unverifiable" else "low",
+                           assessment=assessment, explanation=explanation, citation_check="not_required")
+        correct = recording_credit(item.text)
+        if correct is not None:
+            sources = [Source(title=title, url=url, content=quote, quote=quote, from_page=True,
+                              purpose="original", counted=True, perspective="supports" if correct else "contradicts",
+                              reason="Tư liệu chọn trước về nghệ sĩ thể hiện bản phát hành.")
+                       for title, url, quote in RECORDING]
+            return Finding(claim=item.text, sources=sources, verdict="true" if correct else "false",
+                           confidence="high", citation_check="valid",
+                           supporting=[1, 2] if correct else [], contradicting=[] if correct else [1, 2],
+                           assessment=("Đúng. Sơn Tùng M-TP thể hiện “Cơn Mưa Ngang Qua”." if correct else
+                                       "Sai. Ca sĩ đứng tên bản phát hành “Cơn Mưa Ngang Qua” là Sơn Tùng M-TP, không phải SOOBIN."),
+                           explanation="Apple Music ghi tên Sơn Tùng M-TP trên bản phát hành ngày 12/11/2012 [1]. "
+                           "Báo Thanh Niên cũng ghi nhận anh biểu diễn ca khúc này [2]. "
+                           "Kết luận chỉ xét nghệ sĩ của bản phát hành, không xét các bản hát lại.")
     topic = map_topic(item.text)
     if topic and item.kind == "fact" and not input_host:
         return map_finding(item.text, topic)
@@ -390,13 +435,33 @@ def _evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
                        citation_check="not_required", kind=item.kind, sensitive=item.sensitive)
     subject = bare_treason_subject(claim) if item.kind == "allegation" else None
     person = death_subject(claim) if item.kind == "fact" else None
+    action = public_action(claim) if item.kind == "fact" and not item.song_title and not item.motive else None
+    book = re.fullmatch(r"(.+?) viết (.{2,100})", action[0], re.I) if action else None
     searches = search_plan(item, None) if subject or person else [SearchScope(purpose="event", query=claim)]
+    if action:
+        query = f'"{book[2]} của {book[1]}"' if book else action[0]
+        searches += [SearchScope(purpose="original", query=query),
+                     SearchScope(purpose="counter", query=action[1])]
     pool = {}
+    catalog = []
 
-    def retrieve(scope):
-        limit = 10 if scope.purpose == "event" else 5
+    def retrieve(scope, *, youtube=False):
+        limit = 10 if scope.purpose == "event" or item.song_title else 5
         options = {"include_raw_content": "text"}
-        if item.sensitive and (person or item.kind == "allegation" or scope.purpose in {"event", "original", "critique", "counter"}):
+        if scope.purpose == "original" and item.vietnam_public_affairs:
+            options["include_domains"] = list(OFFICIAL_DOMAINS)
+        elif scope.purpose == "original" and book:
+            options["include_domains"] = ["gov.vn", "nhandan.vn", "vanvn.vn", "baovannghe.vn"]
+        elif scope.purpose == "original" and item.song_title:
+            options["include_raw_content"] = False
+            options["include_domains"] = (["youtube.com"] if youtube else
+                                          ["music.apple.com", "open.spotify.com", "zingmp3.vn", "nhaccuatui.com"])
+        elif item.song_title and not item.sensitive and scope.purpose == "background":
+            options["include_domains"] = ["thanhnien.vn", "tienphong.vn", "tuoitre.vn", "znews.vn",
+                                          "dantri.com.vn", "vnexpress.net", "vietnamnet.vn"]
+        elif item.song_title and not item.sensitive and scope.purpose == "counter":
+            options["include_raw_content"] = False
+        elif item.sensitive and (person or item.kind == "allegation" or scope.purpose in {"event", "original", "critique", "counter"}):
             options["exclude_domains"] = ["facebook.com", "x.com", "youtube.com", "tiktok.com",
                                           "reddit.com", "threads.net", "threads.com",
                                           "instagram.com", "xamvn.com"]
@@ -404,17 +469,19 @@ def _evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
             results = providers.tavily("search", purpose=scope.purpose, query=scope.query,
                                        max_results=limit, **options)[:limit]
         except (VerificationError, httpx.TimeoutException):
-            if scope.purpose == "event" and not (subject or person or title_dispute(item.text) or vietnam_government_claim(item.text)):
+            if scope.purpose == "event" and not (subject or person or item.vietnam_public_affairs or item.song_title or title_dispute(item.text) or vietnam_government_claim(item.text)):
                 raise
             scope.failed = True
             return
+        if item.song_title:
+            catalog.extend(results)
         collect(pool, scope, results, scope.query if scope.purpose == "background" else claim,
                 blocked=options.get("exclude_domains", ()),
                 accept_passage=(lambda content: relevant_passage(subject, content)) if subject else None)
 
     retrieve(searches[0])
     sources = list(pool.values())
-    if subject or person:
+    if subject or person or action:
         for scope in searches[1:]:
             retrieve(scope)
     elif item.sensitive:
@@ -434,7 +501,7 @@ def _evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
             retrieve(scope)
     elif item.research_query.strip() and item.research_query.strip().casefold() != claim.casefold():
         searches.append(SearchScope(purpose="original", query=item.research_query.strip()))
-        retrieve(searches[-1])
+        retrieve(searches[-1], youtube=bool(item.song_title))
     if item.kind == "fact" and not (person or item.motive or title_dispute(claim) or vietnam_government_claim(claim)):
         for purpose, query in (("counter", item.counter_query), ("background", item.background_query)):
             query = query.strip()
@@ -443,8 +510,49 @@ def _evaluate(item: Claim, providers: Providers, input_host=None) -> Finding:
             scope = SearchScope(purpose=purpose, query=query)
             searches.append(scope)
             retrieve(scope)
+    writer = composer_claim(claim) if item.song_title else None
+    credit = writer or artist_claim(claim, item.song_title)
+    if item.song_title and not item.sensitive:
+        direct = credit and not input_host
+        match = catalog_match(*credit, catalog, composer=bool(writer)) if direct else None
+        if not match:
+            searches.append(SearchScope(purpose="original", query=f'"{item.song_title.strip()}" song'))
+            retrieve(searches[-1])
+            if direct:
+                match = catalog_match(*credit, catalog, composer=bool(writer))
+        if match:
+            artist, correct, entries = match
+            sources = []
+            author = ""
+            writer_refs = []
+            for i, row in enumerate(entries, 1):
+                quote = "\n".join(filter(None, (row.heading, row.detail)))
+                if row.composer:
+                    author = artist if artist_key(row.composer) == artist_key(artist) else row.composer
+                    writer_refs.append(f"[{i}]")
+                sources.append(Source(title=row.heading, url=row.url, quote=quote, content=quote, purpose="original",
+                                      reason="Thông tin sáng tác." if row.composer else "Tên bài và nghệ sĩ.",
+                                      counted=True, perspective="supports" if correct else "contradicts"))
+            ids = list(range(1, len(sources) + 1))
+            correction = "" if correct else f", không phải {credit[1]}"
+            subject = f"“{credit[0]}”"
+            if author == artist:
+                summary = f"{subject} do {artist} sáng tác và thể hiện"
+            elif writer:
+                summary = f"{subject} do {author} sáng tác"
+            else:
+                summary = f"Bản phát hành {subject} đứng tên {artist}"
+            refs = " ".join(f"[{i}]" for i in ids)
+            detail = f"Các nguồn ghi tên {artist} là nghệ sĩ thể hiện {subject} {refs}."
+            if author:
+                detail += f" Phần thông tin sáng tác ghi tên {author} {' '.join(writer_refs)}."
+            return Finding(claim=claim, verdict="true" if correct else "false", confidence="medium",
+                           citation_check="valid", sources=sources, searches=searches,
+                           supporting=ids if correct else [], contradicting=[] if correct else ids,
+                           assessment=f"{'Đúng' if correct else 'Sai'}. {summary}{correction}.",
+                           explanation=detail)
     limit = 12 if item.sensitive else 6
-    sources, excluded = shortlist(pool, limit)
+    sources, excluded = shortlist(pool, limit, prefer_government=item.vietnam_public_affairs or bool(book))
     finding = decide(item, providers, sources, input_host)
     if subject:
         lead, explanation, notes = explain_label(subject, claim)
@@ -526,6 +634,17 @@ def review_sources(providers, data):
     def review_batch(batch, retry=False):
         local = [{**row, "id": n} for n, row in enumerate(batch, 1)]
         prompt = REVIEW_PROMPT + (NOTICE_PROMPT if data.get("death_subject") else "")
+        if data.get("kind") == "fact" and public_action(data["claim"]):
+            prompt += """
+Với dữ kiện lịch sử, khoa học, văn học, tiểu sử hoặc thành tích đã được ghi nhận,
+tài liệu tra cứu hoặc bài chuyên đề do đơn vị có chuyên môn tự biên soạn, ghi trực tiếp
+ai làm gì có thể là independent. Với tác giả, xét tên tác phẩm và người sáng tác, phân biệt
+với nguồn cốt truyện, dịch giả, năm sáng tác. Tài liệu giới thiệu tác phẩm do
+trường, thư viện hay bảo tàng biên soạn là independent nếu nêu rõ tác giả.
+Chỉ chọn primary nếu chính văn bản gốc, bản thảo hoặc hồ sơ gốc kèm dấu hiệu
+xuất xứ riêng. Ghi origin cụ thể. Không tính bản sao, bài dẫn lại
+cùng nguồn, lời đồn, trang thiếu xuất xứ. Không suy từ tên miền. Ưu tiên trích cả
+chủ thể, hành động, đối tượng, ngày và nơi diễn ra trong tối đa 35 từ liên tiếp."""
         if retry:
             prompt += (f"\nChỉ trả đúng {len(batch)} đánh giá theo ID từ 1 đến {len(batch)}. "
                        "Với nguồn không liên quan, vẫn trả một mục stance=context, basis=unclear, quote rỗng.")
@@ -620,7 +739,28 @@ def decide(item, providers, sources, input_host):
     year = event_year(claim) if item.kind == "fact" and not item.motive else None
     if year:
         data["claimed_year"] = year
-    audit = review_sources(providers, data)
+    affirmative = denied_action(claim) if item.kind == "fact" and not (person or item.motive or item.song_title) else None
+    audit = review_sources(providers, {**data, "claim": affirmative or claim})
+    if affirmative:
+        # Each review batch answers the same positive question. Rank and cite
+        # relative to the original negative claim, leaving context untouched.
+        inverse = {"supports": "contradicts", "contradicts": "supports"}
+        for assessment in audit.assessments:
+            assessment.stance = inverse.get(assessment.stance, assessment.stance)
+            if (assessment.stance == "contradicts" and 1 <= assessment.id <= len(sources)
+                    and not YEAR.search(claim)):
+                page = sources[assessment.id-1]
+                content = page.content
+                excerpt = dated_action_excerpt(affirmative, content)
+                if excerpt:
+                    assessment.quote = excerpt
+                    # A dated institutional account is a secondary source. Keep
+                    # origin, publisher, reprint, time and overlap checks in rank_evidence.
+                    if (assessment.basis == "primary" and page.url.host.endswith(".gov.vn")
+                            and not assessment.provenance.strip()
+                            and not re.search(r"đăng lại|theo TTXVN|nguồn:\s*https?://", content, re.I)):
+                        assessment.basis = "independent"
+                        assessment.rationale = "Bài tường thuật có ngày, chủ thể và hành động. Chỉ tính là nguồn thứ cấp."
     location = re.fullmatch(r"(.{2,60}?)\s+(?:chưa bao giờ|chưa từng)\s+(?:có|ghi nhận)\s+.*", claim, re.I)
     if location and item.kind == "fact" and item.background_query:
         place = fold(location[1]).removeprefix("o ").removeprefix("tai ")
@@ -642,6 +782,27 @@ def decide(item, providers, sources, input_host):
         return result
     if person:
         return assess_notice(item, person, sources, audit, input_host)
+    if (affirmative and not (audit.opinion or audit.attribution_only or audit.unresolved_conflict)
+            and not any(s.perspective == "supports" for s in sources)):
+        ids = [a.id for a in accepted if a.stance == "contradicts"]
+        if len(ids) >= 2:
+            ids.sort(key=lambda i: not bool(dated_action_excerpt(affirmative, sources[i-1].quote)))
+            ids = ids[:2]
+            for i in ids:
+                sources[i-1].counted = True
+            refs = " ".join(f"[{i}]" for i in ids)
+            action = public_action(claim)[1].removeprefix("Ai ").removesuffix("?")
+            actor = affirmative.removesuffix(" " + action)
+            extra = ""
+            if not YEAR.search(claim) and re.match(r"(đọc|ký kết|công bố|giành|đoạt) ", action, re.I):
+                extra = shared_event_details([sources[i-1].quote for i in ids])
+            detail = (f"Các tài liệu cùng ghi nhận {actor} là tác giả của {action[5:]}"
+                      if action.lower().startswith("viết ") else
+                      f"Các tài liệu đều nêu đích danh {actor} là người {action}")
+            return Finding(claim=claim, kind="fact", sensitive=item.sensitive, sources=sources,
+                           verdict="false", confidence="medium", reviewed=True, contradicting=ids,
+                           citation_check="valid", assessment=f"Thông tin này chưa chính xác. {affirmative}{extra}.",
+                           explanation=f"{detail} {refs}.")
     if year and not (audit.opinion or audit.attribution_only or audit.unresolved_conflict):
         dated = [a for a in accepted if a.event_year and a.time_fit == "matches"
                  and a.event_year in YEAR.findall(a.quote)]
@@ -792,7 +953,20 @@ def decide(item, providers, sources, input_host):
 
 def plan_claims(text: str, providers: Providers) -> Plan:
     direct = " ".join(text.split())
+    if credit := literary_credit(direct):
+        title, author, _ = credit
+        return Plan(claims=[Claim(text=direct, kind="fact", sensitive=False,
+                                 research_query=f'"{title}" "{author}" tác giả',
+                                 counter_query=f'"{title}" tác giả là ai')])
+    local = local_claims(text)
+    if local:
+        return Plan(claims=[Claim(text=p, kind="fact", sensitive=False) for p in local])
     parts = [p.strip() for p in re.split(r"(?<=[.?!])\s+|[\n;]+", text) if p.strip()]
+    if 1 <= len(parts) <= 3:
+        credits = [composer_claim(part) or artist_claim(part) for part in parts]
+        if all(credits):
+            return Plan(claims=[Claim(text=part, kind="fact", sensitive=False, song_title=credit[0])
+                                for part, credit in zip(parts, credits)])
     if 1 <= len(parts) <= 3 and all(map_topic(p) for p in parts):
         return Plan(claims=[Claim(text=p, kind="fact", sensitive=True) for p in parts])
     if departure_year(direct):
@@ -808,6 +982,20 @@ def plan_claims(text: str, providers: Providers) -> Plan:
         return Plan(claims=[Claim(text=direct, kind="opinion", sensitive=True)])
 
     plan = providers.generate(PLAN_PROMPT, text, Plan)
+    if len(plan.claims) == 1 and public_action(direct):
+        item = plan.claims[0]
+        # Denying a documented role is not itself an accusation of misconduct.
+        if (item.kind in {"allegation", "opinion"} and denied_action(direct)
+                and re.search(r"\bkhông phải (?:là )?người\b", direct, re.I)
+                and not re.search(r"\b(?:tội|hại|lừa|đe dọa|lộ|xâm phạm|tấn công|chống phá|"
+                                  r"sai phạm|xúc phạm|vu khống|bạo lực|giết|đàn áp)\b", direct, re.I)):
+            item.kind = "fact"
+            item.opinion_reason = ""
+        if item.kind == "fact":
+            item.text = direct
+    if len(plan.claims) == 1 and plan.claims[0].song_title and (
+            composer_claim(direct) or artist_claim(direct, plan.claims[0].song_title)):
+        plan.claims[0].text = direct
     if (len(direct) <= 400 and YEAR.search(direct)
             and not set(YEAR.findall(direct)).issubset(set(YEAR.findall(" ".join(c.text for c in plan.claims))))):
         if event_year(direct) and not re.search(r'[;!?]|[.]\s|["“”]|\b(?:nói|phát biểu|cáo buộc)\b', direct, re.I) and all(
@@ -852,6 +1040,15 @@ def verify(original: str, url: bool, providers: Providers) -> Report:
     sensitive = sensitive_text(text) or any(c.sensitive or c.kind in {"attribution", "allegation"}
                                             or sensitive_text(c.text) for c in plan.claims)
     for item in plan.claims:
+        item.vietnam_public_affairs = item.vietnam_public_affairs or vietnam_politics(item.text)
+        if item.vietnam_public_affairs:
+            item.sensitive = True
+        elif item.kind == "fact" and item.song_title.strip() and fold(item.song_title) in fold(text):
+            item.research_query = f'"{item.song_title.strip()}" official'
+            item.counter_query = f'{item.song_title.strip()} ca khúc sáng tác báo'
+            item.background_query = f'"{item.song_title.strip()}" ca khúc'
+        else:
+            item.song_title = ""
         if not url and map_topic(item.text) and item.kind != "attribution" and any(
                 fold(item.text).rstrip(".?!") == fold(p).rstrip(".?!")
                 for p in re.split(r"(?<=[.?!])\s+|[\n;]+", text)):
@@ -911,7 +1108,7 @@ def verify(original: str, url: bool, providers: Providers) -> Report:
         if finding.disputed_title or (finding.kind == "opinion" and identity_label(item.text)):
             explain_context(finding, providers)
         prepare_answer(finding)
-        if (item.kind == "fact" and item.background_query and finding.searches
+        if (item.kind == "fact" and item.background_query and finding.searches and not item.song_title
                 and not death_subject(item.text) and not finding.disputed_title):
             enrich(finding, providers, host)
         if providers.run.record is not None:

@@ -36,6 +36,8 @@ class Claim(BaseModel):
     kind: Kind
     sensitive: bool
     research_query: str = Field(default="", max_length=300)
+    vietnam_public_affairs: bool = False
+    song_title: str = Field(default="", max_length=200)
     background_query: str = Field(default="", max_length=300)
     counter_query: str = Field(default="", max_length=300)
     motive: bool = False
@@ -61,6 +63,78 @@ ví dụ cách xếp hạng, chỉ số, phương pháp khảo sát, quyền đ�
 Có thể bỏ tên cá nhân và tiêu đề sự kiện để tìm phản biện căn cứ ở phạm vi rộng hơn.
 response: tìm phản hồi trực tiếp của cá nhân, cơ quan hoặc bên liên quan bằng ngôn ngữ địa phương.
 Không tự thêm sự kiện, tên riêng, cáo buộc hay giả định có phản hồi. Truy vấn không phải bằng chứng."""
+
+
+def literary_credit(text):
+    match = re.fullmatch(r"(?:tác phẩm|bài thơ|tiểu thuyết|truyện ngắn|vở kịch) "
+                         r"([\w “”.'-]{1,80}?) (không phải |không |)(?:là )?của "
+                         r"(?:(?:nhà thơ|nhà văn|tác giả) )?([\w '-]{2,60})[.!]?",
+                         " ".join(text.split()), re.I)
+    if match and not re.search(r"\b(và|nhưng|hay|hoặc|nói|cho rằng|bản quyền|sở hữu)\b", text, re.I):
+        title, negative, author = match.groups()
+        return title.strip(' “”.'), author.strip(), bool(negative)
+
+
+def public_action(text):
+    """Search a recorded action in both directions without changing the user's claim."""
+    words = " ".join(text.split()).rstrip(".?!")
+    if credit := literary_credit(words):
+        title, author, _ = credit
+        return f"{author} viết {title}", f"Ai viết {title}?"
+    if re.search(r"[;.!?]|\b(?:tố|cáo buộc|bị|nói|cho rằng|tuyên bố rằng|và|nhưng|hay|hoặc|"
+                 r"trái phép|giả mạo|gian lận|vi phạm|đạo văn|trộm|lậu|phản quốc|tham nhũng)\b", words, re.I):
+        return None
+    match = re.fullmatch(
+        r"([\w -]{2,65}?) (?:không phải (?:là )?(?:người )?|(?:chính )?là người |"
+        r"không (?:hề )?|chưa (?:từng )?)?(?:đã )?"
+        r"((?:đọc|soạn thảo|phát minh|khám phá|sáng lập|thành lập|giành|"
+        r"đoạt|chỉ huy|ký kết|công bố|viết) .{2,155})", words, re.I)
+    if not match or re.search(r"\b(khong|chua|ai|vi sao|tai sao|co phai|phai chang)\b", fold(match[1])):
+        return None
+    person = re.sub(r"^Bác Hồ$", "Chủ tịch Hồ Chí Minh", match[1], flags=re.I)
+    if re.search(r"\b(khong|chua|ngoai tru|thay vi|duy nhat|chi la)\b", fold(match[2])):
+        return None
+    action = re.sub(r"\btuyên ngôn độc lập\b", "Tuyên ngôn Độc lập", match[2], flags=re.I)
+    return f"{person} {action}", f"Ai {action}?"
+
+
+def denied_action(text):
+    action = public_action(text)
+    if action and re.search(r"\b(không|chưa)\b", text, re.I):
+        return action[0]
+
+
+def dated_action_excerpt(affirmative, content):
+    """Locate an exact dated sentence for the actor, action and object in a reviewed page."""
+    parts = re.fullmatch(r"(.+?) (đọc|ký kết|công bố|giành|đoạt) (?:bản )?(.+)", affirmative, re.I)
+    if not parts:
+        return None
+    actor, verb, obj = map(re.escape, parts.groups())
+    match = re.search(
+        r"\b(?:ngày )?\d{1,2}[/-]\d{1,2}[/-]\d{4}\b[^.!?;\n]{0,110}?\b"
+        + actor + r" (?:đã )?(?:trịnh trọng |long trọng |trực tiếp |ra )?" + verb
+        + r' (?:bản )?["“]?' + obj + r'\b["”]?', content, re.I)
+    if match and not re.search(r"\b(không|chưa|tin đồn|phủ nhận|bác bỏ|kỷ niệm|giả sử)\b", match[0], re.I):
+        return match[0]
+
+
+def shared_event_details(quotes):
+    """Only add a calendar date or named venue repeated in separate accepted excerpts."""
+    dates, places = {}, {}
+    for quote in quotes:
+        date = re.search(r"\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b", quote)
+        place = re.search(r"\btại ((?:[Qq]uảng trường|[Ss]ân vận động|[Nn]hà hát|[Hh]ội trường)"
+                          r"(?: [A-ZĐ][^\W\d_]*){1,5})", quote)
+        if date:
+            day, month, year = map(int, date.groups())
+            key = f"{day}/{month}/{year}"
+            dates[key] = dates.get(key, 0) + 1
+        if place:
+            key = place[1][0].upper() + place[1][1:]
+            places[key] = places.get(key, 0) + 1
+    when = f" vào ngày {next(iter(dates))}" if len(dates) == 1 and sum(dates.values()) >= 2 else ""
+    where = f" tại {next(iter(places))}" if len(places) == 1 and sum(places.values()) >= 2 else ""
+    return when + where
 
 
 def search_plan(item: Claim, follow_up: FollowUp | None) -> list[SearchScope]:
@@ -133,6 +207,13 @@ class EvidenceReview(BaseModel):
 
 
 PLAN_PROMPT = """Tách tối đa 3 luận điểm nguyên tử, giữ chủ thể, thời gian, mức độ chắc chắn.
+Đặt vietnam_public_affairs=true với chính trị, chức vụ công, biên giới, chủ quyền,
+văn bản nhà nước và chính sách của Việt Nam. Không gán chỉ vì có địa danh Việt Nam.
+Nếu kiểm tra nghệ sĩ thể hiện bản phát hành hoặc người sáng tác, ghi song_title chỉ gồm tên bài hát.
+Hiểu “bài X của ca sĩ Y” theo nghĩa nghệ sĩ đứng tên bản phát hành. Giữ nguyên
+tên ca sĩ người dùng nêu. Tìm nghệ sĩ theo tựa bài, không mặc định ca sĩ đó là đúng.
+Phân biệt người sáng tác, quyền sở hữu, biểu diễn, cover và bản phối. Với các
+vai trò khác hoặc nội dung không phải âm nhạc, để song_title rỗng.
 Với mỗi fact, luôn tạo ba truy vấn ngắn khác nhau. research_query tìm bằng chứng
 trực tiếp. counter_query tìm trường hợp ngược lại hoặc tài liệu đính chính.
 background_query tìm kiến thức chuyên ngành giải thích sự việc, ưu tiên tài liệu
@@ -171,7 +252,10 @@ khỏi lời dẫn “nhiều người nói”. Không xếp tin qua đời vào
 Giữ phủ định và tách ngày, tuổi, nguyên nhân thành ý riêng nếu người dùng có nêu.
 Không biến lời kể thành sự thật. Tách việc phát ngôn khỏi nội dung cáo buộc. Ưu tiên
 kiểm chứng cáo buộc chính, không chỉ kiểm tra việc đăng bài. Giữ cách diễn đạt trung lập.
-Với câu gán hành vi cho cá nhân, giữ nguyên nội dung cần xác minh và đặt kind=allegation.
+Chỉ đặt allegation khi quy kết sai phạm, tội danh hoặc hành vi gây hại.
+Ai đọc, viết, ký, phát minh, thực hiện một sự kiện lịch sử, văn hóa, khoa học
+hoặc thể thao là fact, kể cả câu phủ định. Giữ nguyên “không phải là người”.
+Tra cứu hành động ở dạng khẳng định và hỏi ai thực hiện, không mặc định đáp án.
 Không thêm “bị cáo buộc”, “bị tố”, “bị điều tra” hoặc người phát ngôn khi đầu vào
 không nói có sự kiện đó. Nếu có hành vi, thời điểm hoặc tài liệu cụ thể, phải giữ lại.
 Đặt sensitive=true cho chính trị, xung đột, nhân quyền, cáo buộc sai phạm, an ninh,
@@ -195,6 +279,9 @@ tuyết rơi với mưa đá, sương muối, băng giá, tuyết nhân tạo v�
 Phản ví dụ cụ thể đúng đối tượng, thời điểm và phạm vi có thể bác bỏ nhận định
 phủ định tuyệt đối. Không cần nguồn nhắc lại nguyên văn nhận định. Không coi
 việc một nguồn không đề cập sự kiện là bằng chứng sự kiện không xảy ra.
+Với “X không phải là người làm Y”, tư liệu xác nhận X làm Y là contradicts.
+Trích nguyên câu gồm tên, hành động, đối tượng và thời gian, địa điểm nếu có.
+Phân biệt người đọc, người viết và người ký. Chỉ nêu người khác chưa loại trừ X.
 Với luận điểm về năm, điền event_year là chuỗi 4 chữ số chỉ khi quote ghi rõ
 năm diễn ra ĐÚNG sự kiện duy nhất đang xét. Nếu năm khác năm trong câu hỏi,
 đặt stance=contradicts và time_fit=matches. Không lấy năm xuất bản, kỷ niệm,
@@ -262,7 +349,25 @@ def current_role(text: str) -> bool:
         r"(?: [\w -]{1,90})? (?:hien nay|hien tai|duong nhiem|bay gio)[.!?]*", words))
 
 
+OFFICIAL_DOMAINS = ("gov.vn", "chinhphu.vn", "quochoi.vn", "mofa.gov.vn",
+                    "baochinhphu.vn", "vanban.chinhphu.vn", "vpcp.chinhphu.vn")
+
+
+def vietnam_politics(text):
+    words = fold(text)
+    return (island_topic(text) or vietnam_government_claim(text) or
+            ("tuyen ngon doc lap" in words and bool(re.search(r"\b(bac ho|ho chi minh|viet nam|ba dinh)\b", words))) or
+            bool(re.search(r"\b(dang cong san viet nam|quoc hoi viet nam|chu tich nuoc viet nam|"
+                           r"tong bi thu to lam|thu tuong pham minh chinh|bo ngoai giao viet nam)\b", words))
+            or (bool(re.search(r"\b(viet nam|vietnam|vn|vnch)\b", words)) and
+                bool(re.search(r"\b(chinh tri|chinh phu|quoc hoi|chu quyen|lanh tho|bien gioi|"
+                               r"chinh sach|thu tuong|chu tich nuoc|tong bi thu|bau cu|hien phap|"
+                               r"bo truong|ngoai giao|chinh quyen|bien dong|quan dao)\b", words))))
+
+
 def sensitive_text(text: str) -> bool:
+    if vietnam_politics(text):
+        return True
     if island_topic(text) or re.search(
         r"\b(chu quyen|lanh tho|bien gioi|bien dong|phan dong|sovereignty|territorial|"
         r"chinh quyen|chinh phu|thu tuong|tong thong|vnch|viet nam cong hoa|"

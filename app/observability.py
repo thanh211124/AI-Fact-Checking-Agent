@@ -65,6 +65,7 @@ class Reference(BaseModel):
 
 
 class SavedFinding(BaseModel):
+    calculated: bool = False
     claim: str
     kind: Kind
     sensitive: bool

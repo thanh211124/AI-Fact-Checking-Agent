@@ -74,7 +74,7 @@ class Providers:
                  "response": "Tavily tìm phản hồi của bên liên quan"}.get(purpose, "Tavily tìm nguồn")
         if action == "extract":
             stage = "Tavily đọc URL"
-        if "include_domains" in data:
+        if "include_domains" in data and purpose == "event":
             stage = "Tavily tìm bản lưu đúng URL"
         with self.run.trace(stage, self.claim_number) as span:
             result = self._post(span, f"https://api.tavily.com/{action}",

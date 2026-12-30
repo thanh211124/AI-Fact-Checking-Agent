@@ -111,13 +111,10 @@ def island_answer(text):
                                         (r"\b(truong sa|spratlys?)\b", "Trường Sa")]
              if re.search(pattern, words)]
     subject = " và ".join(names)
-    if (re.search(r"\b(trung quoc|china)\b", words)
-            and not re.search(r"\b(viet nam|vietnam|khong|co phai|not)\b|\?", words)):
-        return (f"Nhận định {subject} thuộc Trung Quốc trình bày yêu sách của một bên như thể "
-                f"chủ quyền đã được phân xử. Việt Nam khẳng định chủ quyền đối với {subject} "
-                "và vấn đề này vẫn đang có tranh chấp.")
-    return (f"Việt Nam khẳng định chủ quyền đối với {subject}. Trung Quốc cũng đưa ra "
-            "yêu sách chủ quyền và tranh chấp vẫn chưa được giải quyết.")
+    islands = ("hai quần đảo " if len(names) == 2 else "quần đảo ") + subject
+    return (f"Việt Nam khẳng định chủ quyền đối với {islands}. "
+            "Bộ Ngoại giao Việt Nam nêu rõ lập trường này phù hợp với luật pháp quốc tế. "
+            "Các yêu sách chủ quyền khác vẫn đang có tranh chấp.")
 
 
 def island_topic(text):

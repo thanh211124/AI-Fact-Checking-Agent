@@ -141,7 +141,7 @@ function HistoryEntry({run:r,canReview}:{run:Run,canReview:boolean}) {
           <time dateTime={r.started_at}>{new Date(r.started_at).toLocaleString("vi-VN")}</time>
           {" · "}{status(r)}{record && record.findings.length>1 && " · "+record.findings.length+" luận điểm"}
         </span>
-        {first && <span className="run-preview">{first.context_notes?.length?"Theo tư liệu":"AI"} · {first.assessment}</span>}
+        {first && <span className="run-preview">{first.calculated?"Phép tính":first.context_notes?.length?"Theo tư liệu":"AI"} · {first.assessment}</span>}
       </span>
       <ChevronDown/>
     </summary>
