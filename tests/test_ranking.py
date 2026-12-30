@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from app.agent import Decision, Plan, evaluate, verify
+from app.agent import Decision, Plan, evaluate, prepare_answer, verify
 from app.observability import Run
 from app.evidence import Claim, EvidenceReview, SearchScope
 from app.ranking import collect, rank_evidence, shortlist
@@ -40,6 +40,23 @@ def test_report_separates_journey_from_motive():
 def row(index, content, score=0.5):
     return {"url": f"https://archive{index}.org/page", "title": "Tư liệu lịch sử",
             "content": content, "score": score}
+
+
+def test_answer_uses_original_ids_and_rejects_unapproved_citations():
+    from app.agent import Finding
+    from app.ranking import Source
+
+    quote = "Tư liệu ghi nhận hành trình."
+    sources = [Source(**row(i, quote, score=52), purpose="event", quote=quote,
+                      perspective="supports", counted=i == 2) for i in (1, 2)]
+    finding = Finding(claim="Hành trình", sources=sources, supporting=[2],
+                      verdict="true", confidence="medium", citation_check="valid",
+                      assessment="Theo bài khác [1]", explanation="Theo nguồn bịa [9]")
+    prepare_answer(finding)
+    assert "bài khác" not in finding.assessment
+    assert "[2]" in finding.explanation and "[9]" not in finding.explanation
+    assert [r.id for r in finding.references] == [2]
+    assert finding.references[0].url == sources[1].url
 
 
 def test_hundred_candidates_selection_and_duplicates():

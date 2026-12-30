@@ -44,12 +44,5 @@ export function RankingPanel({sources,excluded,total,stop}:{
         {s.quote && <blockquote>{s.quote}</blockquote>}
       </details>)}
     </details>
-    {!!excluded.length && <details>
-      <summary>Nguồn dừng ở vòng sơ tuyển · {excluded.length}</summary>
-      {excluded.map(s=><div key={s.url} className="assessment">
-        <a href={s.url} target="_blank" rel="noreferrer">{s.title}</a>
-        <div>Sơ tuyển {s.priority}/100 · {s.reason}</div>
-      </div>)}
-    </details>}
   </section>
 }

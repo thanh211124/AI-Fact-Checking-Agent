@@ -67,6 +67,8 @@ class Providers:
 
     def tavily(self, action: str, *, purpose="event", **data):
         stage = {"gap": "Tavily tìm bổ sung khi thiếu bằng chứng",
+                 "background": "Tavily tìm bối cảnh chuyên ngành",
+                 "funeral": "Tavily tìm tường thuật lễ tang",
                  "original": "Tavily tìm tài liệu gốc", "counter": "Tavily tìm bằng chứng phủ nhận",
                  "critique": "Tavily tìm quan điểm phản biện",
                  "response": "Tavily tìm phản hồi của bên liên quan"}.get(purpose, "Tavily tìm nguồn")
@@ -87,6 +89,8 @@ class Providers:
 
     def generate(self, prompt: str, data, schema):
         stage = {"Plan": "AI tách luận điểm", "FollowUp": "AI lập truy vấn đối chiếu",
+                 "Background": "AI giải thích theo lĩnh vực", "Grounding": "Kiểm tra nhận xét với trích dẫn",
+                 "ContextExplanation": "AI giải thích theo tư liệu bối cảnh",
                  "EvidenceReview": "AI rà soát nguồn và mâu thuẫn"}.get(
             schema.__name__, "AI đánh giá bằng chứng")
         try:

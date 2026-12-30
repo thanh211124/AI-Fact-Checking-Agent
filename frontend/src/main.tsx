@@ -1,18 +1,22 @@
 import {useEffect, useState} from "react"
 import {createRoot} from "react-dom/client"
+import "@fontsource/be-vietnam-pro/400.css"
+import "@fontsource/be-vietnam-pro/500.css"
+import "@fontsource/be-vietnam-pro/600.css"
+import "@fontsource/be-vietnam-pro/700.css"
+import {ArrowUpRight, ChartNoAxesCombined, ClipboardCheck, FileText, History,
+  Link2, LoaderCircle, LockKeyhole, Printer, Search, Users, X} from "lucide-react"
 import "./style.css"
+import {Session,Profile,Accounts,type Access} from "./auth"
+import {api} from "./api"
+import {Brand} from "./signin"
 import {RankingPanel, type RankedSource, type Candidate} from "./ranking"
-import {HistoryPanel, Monitor, verdicts, evidenceLabels, type Coverage, type Run} from "./monitor"
+import {HistoryPanel, Monitor, evidenceLabels, type Coverage, type Run} from "./monitor"
+import {Answer, methods, type AnswerData} from "./answer"
 
-type Finding = {
-  kind: string
-  sensitive: boolean
+type Finding = AnswerData & {
   adjusted: boolean
   reviewed: boolean
-  claim: string
-  verdict: string
-  confidence: string
-  explanation: string
   supporting: number[]
   contradicting: number[]
   coverage?:Coverage|null
@@ -21,9 +25,6 @@ type Finding = {
   sources: RankedSource[]
   excluded?: Candidate[]
   stop_reason?: string
-}
-const types: Record<string,string> = {
-  fact:"Sự kiện", attribution:"Phát ngôn", allegation:"Cáo buộc", opinion:"Nhận định chủ quan"
 }
 const basis: Record<string,string> = {
   primary:"Tài liệu gốc", independent:"Nguồn có điều tra riêng", party:"Bên liên quan",
@@ -34,8 +35,10 @@ const groups:Record<string,string> = {
   critique:"Quan điểm phản biện", response:"Phản hồi của bên liên quan", context:"Thông tin bổ sung"
 }
 const purposes:Record<string,string> = {
-  event:"Sự kiện", original:"Tài liệu gốc", counter:"Đính chính, phủ nhận", critique:"Phản biện", response:"Phản hồi", gap:"Tìm bổ sung"
+  background:"Bối cảnh chuyên ngành",
+  event:"Sự kiện", original:"Tài liệu gốc", counter:"Đính chính, phủ nhận", critique:"Phản biện", response:"Phản hồi", gap:"Tìm bổ sung", funeral:"Tường thuật lễ tang"
 }
+
 
 function Sources({finding:f}:{finding:Finding}) {
   const coverage = f.coverage
@@ -71,7 +74,9 @@ function Sources({finding:f}:{finding:Finding}) {
       const members=entries.filter(e=>e.group===group)
       if(!members.length && !wide) return null
       return <section key={group} className="source-group">
-        <h3>{name} <span>{members.length}</span></h3>
+        <h3>{f.disputed_title && (group==="supports" || group==="contradicts")
+          ? group==="supports"?"Nguồn có nội dung cùng chiều":"Nguồn có nội dung khác chiều"
+          : name} <span>{members.length}</span></h3>
         {members.map(({source:s,id})=><details key={s.url}>
           <summary>{id}. {s.title}</summary>
           {!s.basis && f.review_failed && <p>Chưa rà soát nguồn này.</p>}
@@ -83,30 +88,12 @@ function Sources({finding:f}:{finding:Finding}) {
     })}
   </section>
 }
-function findingLabel(f: Finding) {
-  if (f.kind === "attribution") {
-    if(f.verdict==="true") return "Có bằng chứng về việc phát ngôn"
-    if(f.verdict==="false") return "Có bằng chứng bác bỏ việc phát ngôn"
-  }
-  if(f.sensitive && f.verdict==="true") return "Bằng chứng phù hợp với luận điểm"
-  if(f.sensitive && f.verdict==="false") return "Bằng chứng mâu thuẫn với luận điểm"
-  return labels[f.verdict]
-}
 type Report = {mode: string, created_at: string, findings: Finding[], read_method?:string, source_url?:string,
   pending?:string[], warning?:string}
-const methods: Record<string,string> = {
-  facebook:"Bài Facebook công khai do Playwright đọc trong phiên chưa đăng nhập",
-  manual:"Kết quả dựa trên đoạn bạn dán, chưa đối chiếu với nội dung gốc của URL.",
-  extract:"Nội dung do Tavily đọc từ URL",
-  fandom:"Nội dung bài viết từ API công khai của Fandom",
-  indexed:"Bản đã lập chỉ mục của URL này, có thể khác trang hiện tại",
-  excerpt:"Chỉ kiểm chứng đoạn trích đã lập chỉ mục của URL này. Đoạn trích có thể đã cũ."
-}
-const labels: Record<string,string> = {
-  ...verdicts, low: "thấp", medium: "trung bình", high: "cao"
-}
 
-function App() {
+function App({access}:{access:Access}) {
+  const canReview=access.role!=="user"
+  const [page,setPage]=useState("check")
   const [mode, setMode] = useState("connecting")
   const [kind, setKind] = useState("text")
   const [latest, setLatest] = useState<Run>()
@@ -115,22 +102,42 @@ function App() {
       .catch(() => setMode("offline"))
   }, [])
 
-  return <main>
-    <header><strong>✓ &nbsp; Fact Check</strong><small>{mode === "live" ? "Trực tuyến" :
-      mode === "demo" ? "Chế độ thử" : mode === "offline" ? "API ngoại tuyến" : "Đang kết nối"}</small></header>
-    <h1>Kiểm chứng thông tin</h1>
-    <p>Đối chiếu tối đa 3 luận điểm với các nguồn trên web.</p>
-    <nav>{["text","url"].map(k => <button key={k} type="button"
+  return <>
+    <header className="topbar"><div>
+    <Brand/>
+    <nav className="pages" aria-label="Điều hướng">
+      <button aria-pressed={page==="check"} onClick={()=>setPage("check")}><ClipboardCheck/>Kiểm chứng</button>
+      <button aria-pressed={page==="history"} onClick={()=>setPage("history")}>{canReview?<><ChartNoAxesCombined/>Theo dõi & đánh giá</>:<><History/>Lịch sử</>}</button>
+      {access.role==="admin" && <button aria-pressed={page==="accounts"} onClick={()=>setPage("accounts")}><Users/>Tài khoản</button>}
+    </nav>
+    <Profile access={access}/>
+    </div></header>
+    <main>
+    <section hidden={page!=="check"}>
+    <div className="banner">
+      <span className={"mode "+mode}>{mode==="live"?"Trực tuyến":mode==="demo"?"Chế độ thử":mode==="offline"?"API ngoại tuyến":"Đang kết nối"}</span>
+      <h1>Kiểm chứng thông tin</h1>
+      <p>Đối chiếu tối đa 3 luận điểm với các nguồn trên web.</p>
+    </div>
+    <nav className="tabs" aria-label="Nguồn đầu vào">{["text","url"].map(k => <button key={k} type="button"
       aria-pressed={kind === k} onClick={() => setKind(k)}>
-      {k === "text" ? "Văn bản" : "Đường dẫn"}</button>)}</nav>
+      {k === "text" ? <><FileText/>Văn bản</> : <><Link2/>Đường dẫn</>}</button>)}</nav>
     {["text","url"].map(k => <section key={k} hidden={kind !== k}>
-      <CheckPanel kind={k} mode={mode} onRun={setLatest}/>
+      <CheckPanel signedIn={!!access.username} canReview={canReview} kind={k} mode={mode} onRun={setLatest}/>
     </section>)}
-    <HistoryPanel latest={latest}/>
-  </main>
+    </section>
+    {page==="history" && <HistoryPanel latest={latest} canReview={canReview} global={access.role==="admin"}/>}
+    {page==="accounts" && access.role==="admin" && access.username && <Accounts access={access}/>}
+  </main></>
 }
 
-function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>void}) {
+const examples=[
+  "Con người chỉ sử dụng 10% bộ não.",
+  "Âm thanh truyền trong nước nhanh hơn trong không khí.",
+  "Bác Hồ ra đi tìm đường cứu nước năm 1911."
+]
+
+function CheckPanel({kind,mode,onRun,canReview,signedIn}:{kind:string,mode:string,onRun:(run:Run)=>void,canReview:boolean,signedIn:boolean}) {
   const [value, setValue] = useState("")
   const [busy, setBusy] = useState(false)
   const [report, setReport] = useState<Report>()
@@ -138,13 +145,18 @@ function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>
   const [error, setError] = useState("")
   const [manual, setManual] = useState(false)
   const [excerpt, setExcerpt] = useState("")
+  const isText=kind==="text"
+  const limit=isText?12000:2083
+  function edit(next:string){
+    setValue(next);setReport(undefined);setRun(undefined);setError("");setManual(false);setExcerpt("")
+  }
   async function check(useExcerpt=false) {
     setBusy(true)
     setError("")
     setReport(undefined)
     setRun(undefined)
     try {
-      const r = await fetch("/api/v1/check", {
+      const r = await api("check", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify(useExcerpt ? {text:excerpt.trim()} :
           {[kind]: kind==="url" ? value.trim().replace(/^\[[^\]]*\]\((https?:\/\/\S+)\)$/i,"$1") : value.trim()})
@@ -165,16 +177,27 @@ function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>
   }
 
   return <>
-    <form onSubmit={e => {e.preventDefault(); check()}}>
-      <textarea aria-label={kind === "text" ? "Văn bản" : "URL"} rows={kind === "text" ? 6 : 2}
-        disabled={busy} maxLength={kind === "text" ? 12000 : 2083} value={value}
-        onChange={e => {setValue(e.target.value); setReport(undefined); setRun(undefined); setError("");setManual(false);setExcerpt("")}}
-        placeholder={kind === "text" ? "Nhập phát biểu hoặc đoạn văn cần kiểm chứng…" : "https://…"}/>
-      <footer><span>{mode === "demo" ? "Chỉ thử gửi dữ liệu, chưa gọi AI." :
+    <form className="composer" onSubmit={e => {e.preventDefault(); check()}}>
+      <div className="editor">
+        <textarea aria-label={isText?"Văn bản":"URL"} rows={isText?5:2}
+          disabled={busy} maxLength={limit} value={value}
+          onChange={e=>edit(e.target.value)}
+          placeholder={isText?"Nhập hoặc dán nội dung bạn muốn kiểm chứng…":"https://…"}/>
+        <div className="counter">
+          {value && <button type="button" disabled={busy} className="text-link" onClick={()=>edit("")}><X/> Xóa</button>}
+          <span>{value.length.toLocaleString("vi-VN")} / {limit.toLocaleString("vi-VN")}</span>
+        </div>
+      </div>
+      <footer><span><LockKeyhole/>{mode === "demo" ? "Chỉ thử gửi dữ liệu, chưa gọi AI." :
         mode === "live" ? (kind==="url" ? "Chỉ dùng URL công khai. Facebook được mở trong phiên riêng. Dữ liệu có thể gửi tới Fandom, Tavily và AI." : "Dữ liệu sẽ gửi đến Tavily và nhà cung cấp AI.") : "Cần kết nối backend."}</span>
         <button disabled={busy || !value.trim() || !["demo","live"].includes(mode)}>
-          {busy ? "Đang xử lý…" : mode === "demo" ? "Gửi thử" : "Kiểm chứng"}</button></footer>
+          {busy ? <><LoaderCircle className="spin"/>Đang xử lý…</> : <><Search/>{mode==="demo"?"Gửi thử":"Kiểm chứng"}</>}</button></footer>
+      {signedIn && <div className="save-hint">Nội dung bạn gửi và kết quả sẽ được lưu trong lịch sử cá nhân. Tránh gửi thông tin riêng tư.</div>}
     </form>
+    {isText && !value && !busy && <div className="examples">
+      <h2>Thử với một câu mẫu</h2>
+      <div>{examples.map(text=><button key={text} onClick={()=>edit(text)}>{text}<ArrowUpRight/></button>)}</div>
+    </div>}
     <div aria-live="polite">
       {error && <p role="alert">{error}</p>}
       {manual && <form onSubmit={e=>{e.preventDefault();check(true)}}>
@@ -185,9 +208,12 @@ function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>
         <button disabled={busy || !excerpt.trim()}>Kiểm chứng đoạn đã dán</button>
       </form>}
       {report?.mode === "demo" && <article>Đã nhận dữ liệu thử. Chưa thực hiện kiểm chứng.</article>}
-      {report?.mode === "live" && <p>{new Date(report.created_at).toLocaleString("vi-VN")}</p>}
+      {report?.mode === "live" && <div className="tools">
+        <time>{new Date(report.created_at).toLocaleString("vi-VN")}</time>
+        <button className="secondary" onClick={()=>window.print()}><Printer/> In / Lưu PDF</button>
+      </div>}
       {report?.read_method && <p><strong>{methods[report.read_method]}</strong></p>}
-      {report?.warning && <article role="alert">
+      {report?.warning && !!report.pending?.length && <article role="alert">
         <strong>Báo cáo chưa hoàn tất</strong> · {report.warning}
         <p>Các luận điểm chưa kiểm chứng</p>
         <ul>{report.pending?.map(claim=><li key={claim}>{claim}</li>)}</ul>
@@ -195,25 +221,20 @@ function CheckPanel({kind,mode,onRun}:{kind:string,mode:string,onRun:(run:Run)=>
       {report?.source_url && <p>Liên kết Google Dịch đã được chuyển về trang gốc tại{" "}
         <a href={report.source_url} target="_blank" rel="noreferrer">{report.source_url}</a>.
         Kết quả áp dụng cho nội dung gốc.</p>}
-      {report?.findings.some(f=>f.sensitive) && <aside className="scope">
-        <strong>Nội dung cần đối chiếu thận trọng</strong>
-        <div>Mỗi kết quả chỉ áp dụng cho một luận điểm. Việc xác nhận một phát ngôn không
-          chứng minh điều được nói là đúng và không thể hiện sự đồng tình với người nói.</div>
-      </aside>}
-      {report?.findings.map(f => <article key={f.claim}>
-        <small>{types[f.kind] ?? "Luận điểm"}</small>
-        <h2>{f.claim}</h2>
-        <strong>{findingLabel(f)}</strong>
-        {!["insufficient_evidence","unverifiable"].includes(f.verdict) && <> · Độ tin cậy {labels[f.confidence]}</>}
-        <p>{f.explanation}</p>
-        {f.kind==="attribution" && <p>Phạm vi kiểm tra chỉ gồm người phát ngôn và lời được dẫn.</p>}
-        {f.reviewed && <p>Phân loại nguồn do AI ước tính.</p>}
-        <Sources finding={f}/>
+      {report?.findings.map(f => <article className="finding" key={f.claim}>
+        <Answer finding={f}/>
+        {f.review_failed && <p className="no-ref">Nhận xét chỉ dựa trên phần tài liệu đã đối chiếu được.</p>}
+        {canReview && !!f.searches?.length && <details className="source-details technical">
+          <summary>Xem cách tìm và đối chiếu nguồn</summary>
+          {f.reviewed && <p>Phân loại nguồn do AI ước tính.</p>}
+          <Sources finding={f}/>
+        </details>}
       </article>)}
-      {run && <article><Monitor key={run.id} run={run} claims={report?.findings.map(f=>f.claim)}
+      {run && canReview && <article className="technical"><Monitor key={run.id} run={run} claims={report?.findings.map(f=>f.claim)}
         onSave={report ? updated=>{setRun(prev=>prev?.id===updated.id?updated:prev);onRun(updated)} : undefined}/></article>}
     </div>
   </>
 }
 
-createRoot(document.getElementById("root")!).render(<App/>)
+createRoot(document.getElementById("root")!).render(
+  <Session>{state=><App access={state}/>}</Session>)

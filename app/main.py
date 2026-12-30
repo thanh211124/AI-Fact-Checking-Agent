@@ -1,10 +1,12 @@
 import logging
 from pathlib import Path
-import sqlite3
 
 import httpx
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.exceptions import RequestValidationError
+from sqlalchemy.exc import SQLAlchemyError
+from . import auth
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
@@ -12,10 +14,24 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 from .agent import Report, verify
 from .config import Settings
 from .providers import Providers, VerificationError
-from .observability import Run, Verdict, recent_runs, review, summarize
+from .observability import STORAGE_ERRORS, Run, SavedCheck, Verdict, recent_runs, review, summarize
 
 app = FastAPI(title="AI Fact-Checking Agent", version="0.1.0")
 settings = Settings()
+app.include_router(auth.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_input(request, exc):
+    # Never echo credentials from validation errors.
+    return JSONResponse(status_code=422, content={"detail": "Dữ liệu nhập không hợp lệ."})
+
+
+@app.exception_handler(SQLAlchemyError)
+async def db_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": "Không kết nối được cơ sở dữ liệu."})
+
+
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -39,21 +55,24 @@ def health():
 
 
 @app.get("/api/v1/runs")
-def history():
+def history(response: Response, user: auth.Access = Depends(auth.require)):
+    response.headers["Cache-Control"] = "private, no-store"
     try:
-        runs = recent_runs()
+        runs = recent_runs(user.scope, viewer=user.username)
         return {"runs": runs, "summary": summarize(runs)}
-    except sqlite3.Error:
+    except STORAGE_ERRORS:
         raise HTTPException(503, "Không đọc được lịch sử.") from None
 
 
 @app.put("/api/v1/runs/{run_id}/evals")
-def grade(run_id: str, labels: list[Verdict | None]) -> Run:
+def grade(run_id: str, labels: list[Verdict | None], user: auth.Access = Depends(auth.require)) -> Run:
+    if user.role == "user":
+        raise HTTPException(403, "Chỉ Reviewer và Admin được chấm đáp án.")
     try:
-        run = review(run_id, labels)
+        run = review(run_id, labels, user.scope, viewer=user.username)
     except ValueError:
         raise HTTPException(422, "Số nhãn không khớp với số luận điểm.") from None
-    except sqlite3.Error:
+    except STORAGE_ERRORS:
         raise HTTPException(503, "Không lưu được đánh giá.") from None
     if run is None:
         raise HTTPException(404, "Không tìm thấy lượt kiểm chứng.")
@@ -68,9 +87,12 @@ def failed(run, status, stage, detail):
 
 
 @app.post("/api/v1/check", response_model=Report)
-def check(data: Input):
+def check(data: Input, user: auth.Access = Depends(auth.require)):
     run = Run(mode=settings.factcheck_mode)
+    run._owner = user.username
     original = data.text or str(data.url)
+    if user.username:
+        run.record = SavedCheck(kind="url" if data.url else "text", original=original)
     if settings.factcheck_mode == "demo":
         run.finish()
         return Report(mode="demo", original=original, findings=[], run=run)
@@ -80,6 +102,9 @@ def check(data: Input):
         providers = Providers(settings, client, run)
         try:
             report = verify(original, bool(data.url), providers)
+            if run.record is not None:
+                run.record.read_method = report.read_method
+                run.record.pending = report.pending
             run.finish(failure_stage=run.failure_stage)
             return report
         except (VerificationError, httpx.HTTPError, ValueError, KeyError, IndexError,

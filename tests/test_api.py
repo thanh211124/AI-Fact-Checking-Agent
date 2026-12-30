@@ -26,6 +26,7 @@ payload = {"text": "Hà Nội là thủ đô Việt Nam."}
 
 @pytest.fixture(autouse=True)
 def config(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.observability.DSN", None)
     monkeypatch.setattr("app.observability.DB", tmp_path / "runs.sqlite3")
     settings = Settings(_env_file=None, factcheck_mode="demo", tavily_api_key="",
                         llm_api_key="", llm_base_url="https://example.org/v1")
@@ -290,9 +291,13 @@ def test_ai_disconnect(monkeypatch, live, recover):
     assert "private-message" not in response.text
     data = response.json()
     assert calls == 4
-    assert data["pending"] == ([] if recover else ["B"])
+    assert data["pending"] == []
     assert bool(data["warning"]) != recover
-    assert len(data["findings"]) == (2 if recover else 1)
+    assert len(data["findings"]) == 2
+    second = data["findings"][1]
+    assert second["claim"] == "B" and second["assessment"]
+    assert second["verdict"] == ("true" if recover else "insufficient_evidence")
+    assert second["review_failed"] != recover
     assert data["run"]["spans"][-2]["status"] == "error"
     assert client.get("/api/v1/runs").json()["summary"]["completed"] == int(recover)
 

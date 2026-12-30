@@ -7,10 +7,16 @@ from time import perf_counter
 from typing import Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, PrivateAttr
-from .evidence import Confidence, Coverage, Kind
+from pydantic import BaseModel, Field, HttpUrl, PrivateAttr
+from sqlalchemy.exc import SQLAlchemyError
+from . import database
+from .config import Settings
+from .context_notes import Note
+from .evidence import Confidence, Coverage, Kind, Perspective
 
 DB = Path(__file__).resolve().parent.parent / "factcheck-runs.sqlite3"
+DSN = Settings().factcheck_postgres_dsn
+STORAGE_ERRORS = (sqlite3.Error, SQLAlchemyError)
 logger = logging.getLogger("uvicorn.error")
 
 Verdict = Literal["true", "false", "partially_true", "misleading",
@@ -47,6 +53,38 @@ class ClaimEval(BaseModel):
     expected: Verdict | None = None
 
 
+class Reference(BaseModel):
+    id: int
+    title: str
+    url: HttpUrl
+    quote: str
+    from_page: bool
+    counted: bool
+    perspective: Perspective
+    reason: str
+
+
+class SavedFinding(BaseModel):
+    claim: str
+    kind: Kind
+    sensitive: bool
+    disputed_title: bool
+    verdict: Verdict
+    confidence: Confidence
+    assessment: str
+    explanation: str
+    references: list[Reference]
+    context_notes: list[Note]
+
+
+class SavedCheck(BaseModel):
+    kind: Literal["text", "url"]
+    original: str
+    read_method: str | None = None
+    findings: list[SavedFinding] = Field(default_factory=list)
+    pending: list[str] = Field(default_factory=list)
+
+
 class Run(BaseModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     started_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -56,7 +94,9 @@ class Run(BaseModel):
     spans: list[Span] = Field(default_factory=list)
     evals: list[ClaimEval] = Field(default_factory=list)
     failure_stage: str | None = None
+    record: SavedCheck | None = None
     _start: float = PrivateAttr(default_factory=perf_counter)
+    _owner: str | None = PrivateAttr(default=None)
 
     @contextmanager
     def trace(self, stage, claim_number=None):
@@ -78,11 +118,14 @@ class Run(BaseModel):
         logger.info("check_end id=%s status=%d duration_ms=%d calls=%d",
                     self.id, status, self.duration_ms, len(self.spans))
         try:
+            if DSN:
+                database.save(database.engine_for(DSN.get_secret_value()), self.id, self.model_dump_json(), self._owner)
+                return
             with store() as db:
                 db.execute("INSERT INTO runs VALUES (?, ?)", (self.id, self.model_dump_json()))
                 db.execute("DELETE FROM runs WHERE rowid NOT IN "
                            "(SELECT rowid FROM runs ORDER BY rowid DESC LIMIT 100)")
-        except sqlite3.Error:
+        except STORAGE_ERRORS:
             logger.warning("Could not persist run %s", self.id)
 
 
@@ -93,7 +136,17 @@ def store():
         yield db
 
 
-def recent_runs() -> list[Run]:
+def for_viewer(run: Run, owner, viewer) -> Run:
+    # Admins can inspect operational metrics, but only owners can see content.
+    if not owner or owner != viewer:
+        run.record = None
+    return run
+
+
+def recent_runs(owner=None, *, viewer=None) -> list[Run]:
+    if DSN:
+        return [for_viewer(Run.model_validate_json(data), account, viewer) for data, account in
+                database.recent(database.engine_for(DSN.get_secret_value()), owner, viewer=viewer)]
     with store() as db:
         return [Run.model_validate_json(row[0]) for row in
                 db.execute("SELECT data FROM runs ORDER BY rowid DESC LIMIT 100")]
@@ -129,16 +182,24 @@ def summarize(runs: list[Run]) -> dict:
     }
 
 
-def review(run_id: str, labels: list[Verdict | None]) -> Run | None:
+def review(run_id: str, labels: list[Verdict | None], owner=None, *, viewer=None) -> Run | None:
+    def apply_labels(data):
+        run = Run.model_validate_json(data)
+        if not run.evals or len(labels) != len(run.evals):
+            raise ValueError("Label count mismatch")
+        for item, label in zip(run.evals, labels):
+            item.expected = label
+        return run
+
+    if DSN:
+        result = database.update(database.engine_for(DSN.get_secret_value()), run_id, apply_labels,
+                                 owner, viewer=viewer)
+        return for_viewer(*result, viewer) if result else None
     with store() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT data FROM runs WHERE id=?", (run_id,)).fetchone()
         if not row:
             return None
-        run = Run.model_validate_json(row[0])
-        if not run.evals or len(labels) != len(run.evals):
-            raise ValueError("Label count mismatch")
-        for item, label in zip(run.evals, labels):
-            item.expected = label
+        run = apply_labels(row[0])
         db.execute("UPDATE runs SET data=? WHERE id=?", (run.model_dump_json(), run_id))
         return run

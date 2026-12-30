@@ -1,10 +1,8 @@
 import {useEffect, useState} from "react"
+import {api} from "./api"
 
-export const verdicts: Record<string,string> = {
-  true: "Đúng", false: "Sai", partially_true: "Đúng một phần",
-  misleading: "Gây hiểu nhầm", insufficient_evidence: "Chưa đủ bằng chứng",
-  unverifiable: "Không thể kiểm chứng"
-}
+import {Answer, methods, verdicts, type AnswerData} from "./answer"
+import {ChevronDown, FileText, Link2} from "lucide-react"
 const checks: Record<string,string> = {
   valid: "Trích dẫn đúng cấu trúc", invalid: "Sai chỉ số hoặc trùng nhóm",
   missing: "Thiếu trích dẫn", no_sources: "Thiếu nguồn", not_required: "Không yêu cầu dẫn nguồn"
@@ -21,7 +19,10 @@ type Evaluation = {citation_check:string, verdict:string, expected:string|null,
   coverage?:Coverage|null,
   reviewed:boolean, qualifying:number|null, adjusted:boolean, conflict:boolean, sensitive:boolean|null,
   citations:number, sources:number, cited_hosts:number}
+type SavedCheck = {kind:"text"|"url", original:string, read_method?:string|null,
+  findings:AnswerData[], pending:string[]}
 export type Run = {id:string, started_at:string, mode:string, duration_ms:number, status:number,
+  record?:SavedCheck|null,
   spans:Span[], evals:Evaluation[], failure_stage:string|null}
 type History = {runs:Run[], summary:{runs:number, completed:number, claims:number,
   sensitive:number, adjusted:number, reviewed:number, conflicts:number, negative_labels:number,
@@ -38,7 +39,7 @@ export function Monitor({run, claims, onSave}:{run:Run, claims?:string[], onSave
   async function save() {
     setSaving(true)
     try {
-      const response = await fetch("/api/v1/runs/"+run.id+"/evals", {
+      const response = await api("runs/"+run.id+"/evals", {
         method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify(labels)
       })
       if (!response.ok) throw Error()
@@ -88,30 +89,32 @@ export function Monitor({run, claims, onSave}:{run:Run, claims?:string[], onSave
   </section>
 }
 
-export function HistoryPanel({latest}:{latest?:Run}) {
-  const [data,setData] = useState<History>()
-  const [error,setError] = useState(false)
-  useEffect(()=>{
-    const controller = new AbortController()
-    fetch("/api/v1/runs",{signal:controller.signal}).then(r=>{
-      if (!r.ok) throw Error()
-      return r.json()
-    }).then(d=>{setData(d);setError(false)}).catch(()=>{if(!controller.signal.aborted)setError(true)})
-    return ()=>controller.abort()
-  },[latest])
-  if(error) return <p>Không tải được lịch sử. Hãy kiểm tra phiên bản backend.</p>
-  if(!data) return null
-  const s = data.summary
+function status(r:Run) {
+  if(r.status!==200) return "Lỗi"
+  if(r.failure_stage) return "Chưa hoàn tất"
+  return r.mode==="demo"?"Chạy thử":"Hoàn tất"
+}
+
+function Overview({data}:{data:History}){
+  const s=data.summary
+  const failures=data.runs.filter(r=>r.mode==="live" && r.status!==200).length
+  const partial=s.runs-s.completed-failures
   return <article>
-    <h2>Lịch sử và đánh giá</h2>
-    <p>Tổng hợp các lượt trực tuyến trong 100 lượt gần nhất.</p>
-    <div className="stats">
+    <h2>Hiệu quả kiểm chứng</h2>
+    <p>Thống kê các lượt trực tuyến trong {data.runs.length} lượt gần nhất, không tính chế độ thử.</p>
+    <div className="stats overview">
       <div>Hoàn tất<b>{s.completed}/{s.runs}</b></div>
-      <div>Trung bình<b>{s.mean_ms===null?"—":seconds(s.mean_ms)}</b></div>
+      <div>Thời gian trung bình<b>{s.mean_ms===null?"—":seconds(s.mean_ms)}</b></div>
       <div>Thiếu bằng chứng<b>{s.insufficient}/{s.claims}</b></div>
-      <div>Độ chính xác<b>{s.accuracy===null?"Chưa có":(s.accuracy*100).toFixed(1)+"%"}</b></div>
+      <div>Khớp đáp án<b>{s.accuracy===null?"Chưa chấm":(s.accuracy*100).toFixed(1)+"%"}</b></div>
     </div>
-    <p>Khớp {s.correct}/{s.graded} luận điểm đã gắn đáp án chuẩn.</p>
+    {s.runs>0 && <>
+      <div className="distribution" aria-hidden="true">
+        <span style={{flex:s.completed}}/><span style={{flex:partial}}/><span style={{flex:failures}}/>
+      </div>
+      <div className="legend"><span>{s.completed} hoàn tất</span><span>{partial} chưa hoàn tất</span><span>{failures} lỗi</span></div>
+    </>}
+    <p>{s.graded?"Khớp "+s.correct+"/"+s.graded+" luận điểm đã chấm.":"Chưa có đáp án chuẩn để tính độ chính xác."} Còn {s.claims-s.graded} luận điểm chưa chấm trong các lượt hoàn tất.</p>
     {s.confidence_groups && <details>
       <summary>Đối chiếu nguồn và độ tin cậy</summary>
       <p>{s.sensitive} luận điểm nhạy cảm · {s.reviewed} lượt rà soát · {s.conflicts} mâu thuẫn · {s.adjusted} điều chỉnh.</p>
@@ -121,11 +124,92 @@ export function HistoryPanel({latest}:{latest?:Run}) {
         Độ tin cậy {level==="high"?"cao":level==="medium"?"trung bình":"thấp"} · {g.total ? g.correct+"/"+g.total+" khớp" : "Chưa có mẫu"}
       </div>)}
     </details>}
-    <details><summary>Xem lịch sử ({data.runs.length})</summary>
-      {data.runs.map(r=><details key={r.id}>
-        <summary>{new Date(r.started_at).toLocaleString("vi-VN")} · {r.mode} · {r.status===200 && r.failure_stage ? "Chưa hoàn tất" : "HTTP "+r.status} · {seconds(r.duration_ms)}</summary>
-        <Monitor run={r}/>
-      </details>)}
-    </details>
   </article>
+}
+
+function HistoryEntry({run:r,canReview}:{run:Run,canReview:boolean}) {
+  const [expanded,setExpanded]=useState(false)
+  const record=r.record
+  const isUrl=record?.kind==="url"
+  const first=record?.findings[0]
+  return <details className="run" onToggle={e=>setExpanded(e.currentTarget.open)}>
+    <summary>
+      <span className="run-icon">{isUrl?<Link2/>:<FileText/>}</span>
+      <span className="run-summary">
+        <strong>{record?.original || "Lượt kiểm chứng chỉ có số liệu"}</strong>
+        <span className="run-meta">
+          <time dateTime={r.started_at}>{new Date(r.started_at).toLocaleString("vi-VN")}</time>
+          {" · "}{status(r)}{record && record.findings.length>1 && " · "+record.findings.length+" luận điểm"}
+        </span>
+        {first && <span className="run-preview">{first.context_notes?.length?"Theo tư liệu":"AI"} · {first.assessment}</span>}
+      </span>
+      <ChevronDown/>
+    </summary>
+    {expanded && <div className="run-body">
+      {record ? <>
+        {isUrl && <a href={record.original} target="_blank" rel="noreferrer">Mở đường dẫn đã kiểm chứng ↗</a>}
+        {record.read_method && <p>{methods[record.read_method]}</p>}
+        {r.mode==="demo" && <p>Đây là lượt thử, chưa có nhận xét của AI.</p>}
+        {r.status!==200 && <p role="alert">Không hoàn tất kiểm chứng ở bước {r.failure_stage ?? "xử lý"}.</p>}
+        {record.findings.map((f,i)=><Answer key={i} finding={f}/>)}
+        {!!record.pending.length && <p>Chưa kiểm chứng xong · {record.pending.join(" · ")}</p>}
+      </> : <>
+        <p>Không có nội dung để hiển thị. Chỉ chủ tài khoản xem được các báo cáo đã lưu từ khi có tính năng này.</p>
+        {!canReview && r.evals.map((e,i)=><p key={i}>Luận điểm {i+1} · {verdicts[e.verdict]}</p>)}
+      </>}
+      {canReview && <Monitor run={r} claims={record?.findings.map(f=>f.claim)}/>}
+    </div>}
+  </details>
+}
+
+function searchable(text:string) {
+  return text.normalize("NFD").replace(/\p{M}/gu,"").toLowerCase().replace(/đ/g,"d")
+}
+
+export function HistoryPanel({latest,canReview,global}:{latest?:Run,canReview:boolean,global:boolean}) {
+  const [data,setData] = useState<History>()
+  const [error,setError] = useState(false)
+  const [version,refresh]=useState(0)
+  const [filter,setFilter]=useState("")
+  const [search,setSearch]=useState("")
+  useEffect(()=>{
+    const controller = new AbortController()
+    setError(false)
+    api("runs",{signal:controller.signal}).then(r=>{
+      if (!r.ok) throw Error()
+      return r.json()
+    }).then(d=>{if(!controller.signal.aborted)setData(d)}).catch(()=>{if(!controller.signal.aborted)setError(true)})
+    return ()=>controller.abort()
+  },[latest,version])
+  const query=searchable(search.trim())
+  const rows=(data?.runs??[]).filter(r=>{
+    if(query && ![r.id,r.record?.original,...(r.record?.findings.map(f=>f.claim)??[])]
+      .some(value=>value && searchable(value).includes(query))) return false
+    if(filter==="pending") return status(r)==="Hoàn tất" && r.evals.some(e=>e.expected===null)
+    return !filter || filter===status(r)
+  })
+  return <section>
+    <h1>{global?"Theo dõi hệ thống":canReview?"Theo dõi & đánh giá":"Lịch sử của bạn"}</h1>
+    <div className="tools">
+      <span>{global?"Tối đa 100 lượt gần nhất của mọi tài khoản.":"Tối đa 100 lượt gần nhất của bạn."}</span>
+      <button className="secondary" onClick={()=>refresh(v=>v+1)}>Làm mới</button>
+    </div>
+    {error?<p role="alert">Không tải được lịch sử. Hãy thử làm mới.</p>:!data?<p>Đang tải lịch sử…</p>:<>
+      {canReview && <Overview data={data}/>}
+      <article>
+        <h2>Lượt kiểm chứng ({rows.length}/{data.runs.length})</h2>
+        <p>Chọn một lượt để xem lại nhận xét, lý do và nguồn dẫn.{global && " Nội dung của tài khoản khác được ẩn."}</p>
+        <div className="filters">
+          <input type="search" value={search} onChange={e=>setSearch(e.target.value)} aria-label="Tìm lịch sử" placeholder="Tìm theo nội dung hoặc đường dẫn…"/>
+          <select aria-label="Lọc lượt kiểm chứng" value={filter} onChange={e=>setFilter(e.target.value)}>
+            <option value="">Mọi trạng thái</option>
+            {["Hoàn tất","Chưa hoàn tất","Lỗi","Chạy thử"].map(label=><option key={label}>{label}</option>)}
+            {canReview && <option value="pending">Chưa chấm đủ</option>}
+          </select>
+        </div>
+        {!rows.length && <p>{data.runs.length?"Không có kết quả khớp bộ lọc.":"Chưa có lượt kiểm chứng nào."}</p>}
+        {rows.map(r=><HistoryEntry key={r.id} run={r} canReview={canReview}/>)}
+      </article>
+    </>}
+  </section>
 }

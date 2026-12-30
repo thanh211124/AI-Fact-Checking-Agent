@@ -58,7 +58,7 @@ def best_passage(raw, snippet, keywords):
     return passage, False
 
 
-def collect(pool, scope, results, claim):
+def collect(pool, scope, results, claim, *, blocked=(), accept_passage=None):
     scope.returned = len(results)
     keywords = terms(claim)
     for row in results:
@@ -70,13 +70,15 @@ def collect(pool, scope, results, claim):
         except ValidationError:
             scope.unusable += 1
             continue
-        if url.username or url.password or not isinstance(row.get("title"), str):
+        host = (url.host or "").rstrip(".").lower()
+        if (url.username or url.password or not isinstance(row.get("title"), str)
+                or any(host == domain or host.endswith("." + domain) for domain in blocked)):
             scope.unusable += 1
             continue
         snippet = row.get("content")
         content, from_page = best_passage(row.get("raw_content"),
                                           snippet.strip() if isinstance(snippet, str) else "", keywords)
-        if not content:
+        if not content or (accept_passage and not accept_passage(content)):
             scope.unusable += 1
             continue
         score = row.get("score")
